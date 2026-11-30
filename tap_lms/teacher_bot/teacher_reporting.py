@@ -16,7 +16,13 @@ from tap_lms.utils.scheduled_jobs import get_job_config
 
 SCHEDULED_JOB_NAME = "teacher_reporting.run_weekly_extract"
 
-LOCK_STALE_MINUTES = 10
+# NOTE: bumped from 10 -> 100. run_weekly_extract now legitimately runs for
+# ~1.3 hours (78 minutes) on the "long" queue (see the dispatch block in
+# run_weekly_extract below). At 10 minutes, _run_in_progress() would have
+# incorrectly treated a still-running job as abandoned/stale and allowed a
+# second concurrent run to start. 100 minutes comfortably covers the real
+# runtime with margin while still catching genuinely stuck runs.
+LOCK_STALE_MINUTES = 100
 STUDENT_CHUNK_SIZE = 5000
 SCHOOL_CHUNK_SIZE = 5000
 DISTRICT_CHUNK_SIZE = 5000
@@ -307,17 +313,10 @@ def _group_by_grade(df):
     if df.empty:
         return []
 
-    both = df["watched_video"].astype(bool) & df["shared_work"].astype(bool)
-    either = df["watched_video"].astype(bool) | df["shared_work"].astype(bool)
-    df["_status_rank"] = 2
-    df.loc[either, "_status_rank"] = 1
-    df.loc[both, "_status_rank"] = 0
-
-    df = df.sort_values(["_status_rank", "student_name"], kind="stable")
+    df = df.sort_values(["student_name"], kind="stable")
 
     groups = []
     for grade_label, chunk in df.groupby("grade", sort=False):
-        chunk = chunk.drop(columns="_status_rank")
         groups.append({
             "grade": grade_label,
             "students": chunk.to_dict("records"),
@@ -393,22 +392,21 @@ th, td {
   font-size: 11.5px;
 }
 th {
-  background: #EAF3ED;
-  color: #145C3A;
+  background: #E8E8E8;
+  color: #4A4A4A;
   font-weight: 700;
   font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.3px;
   border-bottom: 1px solid #D9D9D9;
 }
-td { border-bottom: 1px solid #D9D9D9; }
+td { border-bottom: 1px solid #D9D9D9; background: #FFFFFF; }
+tr.row-both td { background: #EAF3ED; }
 td.name-col { width: 55%; text-align: left; color: #1C1C1C; font-weight: 600; }
 td.mark-col { width: 22.5%; }
 .icon-yes, .icon-no { font-weight: 700; font-size: 13px; }
 .icon-yes { color: #145C3A; }
 .icon-no { color: #A33A34; }
-.row-both td { background: #EAF3ED; }
-.row-partial td { background: #FFF6D9; }
 .footer {
   margin-top: 16px;
   padding-top: 7px;
@@ -435,7 +433,7 @@ td.mark-col { width: 22.5%; }
   </thead>
   <tbody>
     {% for s in g.students %}
-    <tr class="{% if s.watched_video and s.shared_work %}row-both{% else %}row-partial{% endif %}">
+    <tr{% if s.watched_video and s.shared_work %} class="row-both"{% endif %}>
       <td class="name-col">{{ s.student_name }}</td>
       <td class="mark-col">{% if s.watched_video %}<span class="icon-yes">&#10003;</span>{% else %}<span class="icon-no">&#10007;</span>{% endif %}</td>
       <td class="mark-col">{% if s.shared_work %}<span class="icon-yes">&#10003;</span>{% else %}<span class="icon-no">&#10007;</span>{% endif %}</td>
@@ -595,7 +593,35 @@ def _iter_batches(items, batch_size):
         yield items[i:i + batch_size]
 
 
-def run_weekly_extract():
+def run_weekly_extract(_dispatched=False):
+    # --- SAFE-DISPATCH BLOCK (added) -----------------------------------
+    # Root cause: Frappe's scheduler enqueues "Cron"-frequency jobs onto the
+    # "default" RQ queue, which has a hard 300-second timeout (confirmed via
+    # ScheduledJobType.get_queue_name(): it only returns "long" when "Long"
+    # is in self.frequency, and "Cron" never matches). This job's real
+    # runtime is ~1.3 hours, so it was being silently SIGKILL'd by RQ partway
+    # through batch rendering, with no exception and nothing logged.
+    #
+    # Fix: when called the normal way (by cron, with no arguments), this
+    # function does nothing except re-enqueue itself onto the "long" queue
+    # with an explicit, generous timeout, then returns immediately -- well
+    # within the 300s budget of the call that triggered it. The re-enqueued
+    # call passes _dispatched=True, which skips this block and falls
+    # through to the real logic below, completely unchanged.
+    #
+    # Function name, signature call shape (zero-arg calls still work),
+    # and hooks.py's cron entry are all unaffected.
+    if not _dispatched:
+        frappe.enqueue(
+            "tap_lms.teacher_bot.teacher_reporting.run_weekly_extract",
+            queue="long",
+            timeout=7200,  # 2 hours: ~1.5x margin over the observed ~1.3hr runtime
+            job_name="teacher_reporting_weekly_extract",
+            _dispatched=True,
+        )
+        return {"status": "dispatched"}
+    # --- END SAFE-DISPATCH BLOCK ----------------------------------------
+
     run_started = now_datetime()
     settings = get_reporting_settings()
     if not settings.enabled:
@@ -683,7 +709,24 @@ def run_weekly_extract():
     batches = list(_iter_batches(schools_with_names, batch_size))
     total_batches = len(batches)
 
+    # --- DEBUG (added): confirm we reached the batch-processing stage and
+    # record the exact parameters being used, so that if the job stops
+    # again we can tell whether it died before entering this stage at all.
+    _append_log_line(
+        run,
+        f"{now_datetime()} — starting batch processing: total_batches={total_batches} "
+        f"batch_size={batch_size} max_workers={max_workers} "
+        f"schools_to_render={len(schools_with_names)}"
+    )
+
     for batch_idx, batch in enumerate(batches, start=1):
+        # --- DEBUG (added): mark entry into each batch *before* the
+        # ThreadPoolExecutor block runs. If a run stops mid-batch (worker
+        # hang, OOM kill, process timeout), this line tells us which batch
+        # it was in, even though the matching "batch ... done" line below
+        # never gets written.
+        _append_log_line(run, f"{now_datetime()} — batch {batch_idx}/{total_batches} starting")
+
         batch_error_samples = []
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:

@@ -49,14 +49,15 @@ class GoogleSheetsClient:
         )
         return self._get_json(f"{SHEETS_API_BASE}/{spreadsheet_id}", {"fields": fields})
 
-    def get_tab_titles(self, spreadsheet_id: str) -> list[str]:
+    def get_tab_titles(self, spreadsheet_id: str, skip_hidden: bool = False) -> list[str]:
         metadata = self._get_json(
             f"{SHEETS_API_BASE}/{spreadsheet_id}",
-            {"fields": "sheets.properties.title"},
+            {"fields": "sheets.properties(title,hidden)"},
         )
         return [
             sheet["properties"]["title"]
             for sheet in metadata.get("sheets") or []
+            if not (skip_hidden and sheet["properties"].get("hidden"))
         ]
 
     def get_batch_values(
@@ -187,7 +188,7 @@ class GoogleSheetsClient:
         )
 
     def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        return self._request_json("GET", url, params=params)
+        return self._request_json("GET", url, params=params, retries=MAX_RETRIES)
 
     def _post_json(self, url: str, body: dict[str, Any], retries: int = 0) -> dict[str, Any]:
         return self._request_json("POST", url, json_body=body, retries=retries)
@@ -379,6 +380,14 @@ def sheet_row_count(metadata: dict[str, Any], sheet_name: str) -> int:
             grid = props.get("gridProperties") or {}
             return int(grid.get("rowCount") or 1000)
     return 1000
+
+
+def sheet_column_count(metadata: dict[str, Any], sheet_name: str) -> int:
+    for sheet in metadata.get("sheets") or []:
+        props = sheet.get("properties") or {}
+        if props.get("title") == sheet_name:
+            return int((props.get("gridProperties") or {})["columnCount"])
+    raise RuntimeError(f"Could not resolve column count for tab: {sheet_name}")
 
 
 def get_cell_text(row: list[Cell], index: int) -> str:
