@@ -14,6 +14,13 @@ It now anchors to the last successful sweep's own finished_at (read from
 Shared Logs), falling back to the full lookback ceiling only on the very
 first run or when the gap since last success exceeds that ceiling —
 hit_ceiling now reflects that real condition instead of always being False.
+
+OBJECT KEY SHAPE: _promote_one_submission_to_r2 mints its R2 object key
+via the NEW build_object_key shape:
+submissions/tapapp{submission_id}_{media_type}.{ext}. Only that call site
+changed from the previous (assignment_id/student_id-embedding) shape --
+everything else in this file (_resolve_sweep_window,
+_fetch_eligible_submissions, run_sweep, run, etc.) is unchanged.
 """
 
 from __future__ import annotations
@@ -219,12 +226,14 @@ def _promote_one_submission_to_r2(
         frappe.logger().info(f"_promote_one_submission_to_r2: could not resolve extension for submission_id={submission_id} -- skipping.")
         return None
 
+    # NEW object-key shape: submissions/tapapp{submission_id}_{media_type}.{ext}
     r2_object_key = build_object_key(
+        submission_id=submission_id,
+        media_type=media_type,
+        ext=resolved_ext,
         assignment_id=assignment_id,
         student_id=student_id,
-        submission_id=submission_id,
         attempt=int(attempt) if attempt else 1,
-        ext=resolved_ext,
     )
 
     _upload_to_r2(r2_creds, r2_object_key, content_bytes, content_type)

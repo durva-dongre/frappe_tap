@@ -72,14 +72,13 @@ decides or overrides.
 OBJECT KEY SHAPE
 -----------------
 The R2 object key this module mints is built via
-shared.submission.object_naming.build_object_key -- the exact same
-function/shape used for the GCS key itself
-(tapapp/{assignment_id}/{student_id}/{submission_id}-{attempt}.{ext}) --
-so the R2 copy lives under a key that is byte-shape-identical to the
-convention the rest of this codebase already uses, and that matches the
-Worker's own OBJECT_KEY_PATTERN
-(worker/src/handlers/internalHandlers.ts):
-    ^tapapp/[A-Za-z0-9_-]{3,80}/[A-Za-z0-9_-]{3,80}/[A-Za-z0-9_-]+-[1-9][0-9]?\\.[A-Za-z0-9]{1,10}$
+shared.submission.object_naming.build_object_key, under the NEW object-key
+shape: submissions/tapapp{submission_id}_{media_type}.{ext}. assignment_id,
+student_id, and attempt are still passed through to build_object_key (kept
+for call-site parity with shared/jobs/gallery_promotion_sweep.py and for
+any future Option B assignment-id metadata binding), but the new key shape
+itself no longer embeds them -- build_object_key ignores them for the
+purposes of the minted key string itself.
 
 The extension used in that key is recovered from the SOURCE GCS object's
 own stored extension (parsed from gcs_submission_url's own object_key)
@@ -153,11 +152,10 @@ def promote_submission_media_to_r2(
     attempt: int | None = None,
 ) -> Optional[R2PromotionResult]:
     """Copies one submission's media from GCS (whatever bucket
-    gcs_submission_url names) to R2, under the gallery's
-    tapapp/{assignment_id}/{student_id}/{submission_id}-{attempt}.{ext}
-    key shape, and returns {"r2_object_key": ..., "media_type": ...} for
-    the caller to hand to shared.storage.gallery_promotion.
-    notify_worker_gallery_index.
+    gcs_submission_url names) to R2, under the gallery's NEW
+    submissions/tapapp{submission_id}_{media_type}.{ext} key shape, and
+    returns {"r2_object_key": ..., "media_type": ...} for the caller to
+    hand to shared.storage.gallery_promotion.notify_worker_gallery_index.
 
     Returns None (logged at info level) for any case where there is
     legitimately nothing to promote: a missing/blank/non-GCS
@@ -246,12 +244,14 @@ def promote_submission_media_to_r2(
         )
         return None
 
+    # NEW object-key shape: submissions/tapapp{submission_id}_{media_type}.{ext}
     r2_object_key = build_object_key(
+        submission_id=submission_id,
+        media_type=media_type,
+        ext=resolved_ext,
         assignment_id=assignment_id,
         student_id=student_id,
-        submission_id=submission_id,
         attempt=int(attempt) if attempt else 1,
-        ext=resolved_ext,
     )
 
     _upload_to_r2(r2_creds, r2_object_key, content_bytes, content_type)
