@@ -155,6 +155,38 @@ def _apply_completion_fields(result: dict, program_enrollment_doc, just_complete
 
 
 def submit_video_watched(program_enrollment_doc, unit_id: str, video_id: str, watched: bool, context: str = "program") -> dict:
+    """
+    FIX (sync blindness): award_points is now called with bump_activity=True
+    (previously False). See shared/progress/rewards.py's module docstring
+    for the full history of why this was originally False, and the
+    corrected reasoning for why it must be True.
+
+    Summary of the fix: /progress/sync's own "changed" gate
+    (shared/profile/sync.py::get_sync_payload) compares the CURRENT
+    last_activity_at epoch against the client's last-seen epoch to decide
+    whether to send ANYTHING back at all -- not just submission fields, but
+    also current_learning_unit, completed_activities, and
+    last_activity_type. bump_activity=False meant a video-watch call never
+    advanced last_activity_at, so the very next /sync call (e.g. on an app
+    refresh) would report changed: false and omit completed_activities
+    entirely -- even though the video had just been recorded as watched.
+    A client with no other way to learn "is this unit's video done" (list/
+    get are submission-only; sync was the only route reporting
+    completed_activities) would then show the video as not-yet-done and
+    let the student re-enter a unit whose video was already watched.
+
+    bump_activity=True makes last_activity_at advance on every video-watch
+    call (first watch; a repeat/no-op call with watched=False or an
+    already-watched unit still goes through this same call, see the
+    `award_points` call below is only reached when watched and not
+    already_watched -- so a true repeat watch does NOT re-bump, matching
+    submission's own "every successful attempt bumps" semantics as closely
+    as the video/repeat distinction allows). This is deliberately the same
+    policy submit_artwork already uses (bump_activity=True on every
+    successful attempt) -- video/quiz/submission now all agree that "this
+    unit's progress state changed" is exactly the condition that should
+    make /sync report something new.
+    """
     watched = bool(watched)
 
     if context == "program":
@@ -170,7 +202,10 @@ def submit_video_watched(program_enrollment_doc, unit_id: str, video_id: str, wa
     if watched and not already_watched:
         row.video_watched = 1
         points_awarded = points_for_video()
-        award_points(owning_doc, points_awarded, bump_activity=False)
+        # FIX: bump_activity=True (was False) -- see this function's own
+        # docstring above and shared/progress/rewards.py's module
+        # docstring for the full reasoning.
+        award_points(owning_doc, points_awarded, bump_activity=True)
         activate_if_inactive(owning_doc)
     elif not watched:
         repeat = already_watched
@@ -191,6 +226,34 @@ def submit_video_watched(program_enrollment_doc, unit_id: str, video_id: str, wa
 
 
 def submit_quiz(program_enrollment_doc, unit_id: str, quiz_id: str, answers: list[dict], context: str = "program") -> dict:
+    """
+    FIX 1 (sync blindness): award_points is now called with
+    bump_activity=True (previously False) -- see submit_video_watched's own
+    docstring above and shared/progress/rewards.py's module docstring for
+    the full reasoning. A graded quiz now advances last_activity_at, so
+    /sync correctly reports completed_activities including "quiz"
+    immediately after grading, instead of only after a subsequent
+    submission bumps the same clock.
+
+    FIX 2 (repeat-submit dead end): previously, submitting a quiz for a
+    unit whose quiz was already graded unconditionally raised
+    CapReached("quiz has already been graded for this unit") -- a hard
+    409 CONFLICT, with no way for the client to recover the already-graded
+    result. Combined with FIX 1's bug (which hid "quiz already done" from
+    /sync after a refresh), a student who refreshed mid-flow would see no
+    indication the quiz was done, retry it, and immediately hit this 409
+    with nothing useful to show.
+
+    This function now mirrors submit_video_watched's own repeat semantics:
+    a resubmission against an already-graded quiz returns the PREVIOUSLY
+    GRADED result (quiz_id, correct_count, total_count read back from the
+    stored quiz_json) with points_awarded: 0 and repeat: True, instead of
+    raising. No re-grading happens, no points are re-awarded, and
+    last_activity_at is not re-bumped for a repeat (bump_activity is only
+    ever invoked on the single award_points call in the fresh-grading path
+    below) -- consistent with "a repeat call reports what already
+    happened, it does not redo it."
+    """
     if context == "program":
         _validate_program_sequence(program_enrollment_doc, unit_id)
         owning_doc, row = program_enrollment_doc, get_or_create_unit_progress_row(program_enrollment_doc, unit_id, "program")
@@ -205,8 +268,33 @@ def submit_quiz(program_enrollment_doc, unit_id: str, quiz_id: str, answers: lis
             existing_quiz = json.loads(existing_quiz)
         except (TypeError, ValueError):
             existing_quiz = None
+
     if existing_quiz and isinstance(existing_quiz, dict) and existing_quiz.get("graded"):
-        raise CapReached("quiz has already been graded for this unit")
+        # FIX 2: replay the previously-graded result instead of raising
+        # CapReached. Shape matches the normal (fresh-grading) return
+        # below exactly, so tap_app/api/progress.py::submit_quiz needs no
+        # change -- it already just forwards whatever this function
+        # returns, plus _save_affected_docs/_resolve_updated_at, which are
+        # safe to call again on a repeat (pe.save() / owning_doc.save()
+        # are idempotent no-ops here since nothing was mutated).
+        status_result = recompute_unit_status(row)
+        result = {
+            "quiz_id": existing_quiz.get("quiz_id", quiz_id),
+            "correct_count": existing_quiz.get("correct_count", 0),
+            "total_count": existing_quiz.get("total_count", 0),
+            "points_awarded": 0,
+            "points_total": owning_doc.points or 0,
+            "context": context,
+            "repeat": True,
+            "_owning_doc": owning_doc,
+            "_row": row,
+        }
+        # just_completed is always False here: the unit's status was
+        # already (re-)computed as part of the original grading call that
+        # set quiz_json.graded=True in the first place, so this repeat
+        # call can never itself be the call that flips completion.
+        _apply_completion_fields(result, owning_doc, status_result["just_completed"], context, unit_id)
+        return result
 
     quiz_rows = frappe.db.sql(
         """
@@ -274,7 +362,10 @@ def submit_quiz(program_enrollment_doc, unit_id: str, quiz_id: str, answers: lis
     })
 
     points_awarded = points_per_quiz_correct() * correct_count
-    award_points(owning_doc, points_awarded, bump_activity=False)
+    # FIX: bump_activity=True (was False) -- see this function's own
+    # docstring above and shared/progress/rewards.py's module docstring
+    # for the full reasoning.
+    award_points(owning_doc, points_awarded, bump_activity=True)
     activate_if_inactive(owning_doc)
 
     status_result = recompute_unit_status(row)

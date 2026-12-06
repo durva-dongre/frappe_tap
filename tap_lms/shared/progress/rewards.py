@@ -52,32 +52,65 @@ correctly saved its Shared Settings at least once will never exercise
 them; one that hasn't gets the documented default behavior instead of a
 silently corrupted points/gems column.
 
-LAST_ACTIVITY_AT POLICY
--------------------------
-award_points() and award_points_by_name() do NOT bump last_activity_at
-unconditionally. The goal: last_activity_at (and therefore sync's
-"has anything changed" check) should advance only when a SUBMISSION
-updates -- so a plain video watch or quiz attempt does not, on its own,
-cause sync to report changed: true for the submission-related fields it
-was never meant to signal.
+LAST_ACTIVITY_AT POLICY (REVISED)
+------------------------------------
+award_points() and award_points_by_name() take an explicit bump_activity
+flag controlling whether the call also advances last_activity_at to now()
+as part of the same update, alongside the points delta.
 
-The caller decides, explicitly, whether an activity counts as a
-last_activity_at-worthy event by passing bump_activity=True:
+PREVIOUS POLICY (no longer in effect -- kept here, struck through in
+spirit, as a record of what changed and why): video/quiz activity used to
+pass bump_activity=False, with the stated goal of keeping
+last_activity_at -- and therefore /progress/sync's own "has anything
+changed" check -- advancing only on a SUBMISSION update, so a plain video
+watch or quiz attempt would not make sync report changed: true for
+"the submission-related fields it was never meant to signal."
+
+THE BUG THAT POLICY CAUSED: shared/profile/sync.py::get_sync_payload uses
+last_activity_at for ONE THING ONLY -- deciding whether to send ANY of
+points, gems, current_learning_unit, completed_activities, or
+last_activity_type back to the client at all (the "changed" gate). It is
+not a submission-only signal; it is sync's entire "is there anything new
+to report" switch. Because video/quiz never bumped it, a client that
+synced right after watching a video or finishing a quiz (e.g. a page
+refresh) would get back {"changed": false, "updated_at": 0} -- hiding the
+very activity that just happened. Since there is no other route that
+reports completed_activities (submission.list/get are submission-only
+reads), the client had no way to learn "the video/quiz is already done"
+and would let the student redo it. For quiz specifically this led to a
+hard dead end: quiz grading is one-shot (a second graded submission raises
+CapReached, a 409), so "just do it again" -- the only recovery a client
+had for the video case -- doesn't even work for quiz.
+
+CURRENT POLICY: every caller now passes bump_activity=True on the call
+that actually records a genuine state change for this activity:
   - shared/progress/activities.py (submit_video_watched, submit_quiz):
-    call award_points(doc, amount, bump_activity=False) -- video/quiz
-    activity awards points but does NOT advance last_activity_at.
-  - shared/submission/lifecycle.py (submit_artwork): calls
-    award_points(pe, points_awarded, bump_activity=True) on every
-    successful attempt (first or reattempt) -- see that module's
-    Decision D docstring.
-  - shared/submission/review_result.py: continues to bump
+    bump_activity=True on the one award_points call made when a FRESH
+    activity is recorded (first watch; first grading). A true repeat
+    (already-watched video; already-graded quiz, now replayed via its own
+    repeat path rather than re-graded) does not call award_points again at
+    all, so there is nothing to bump redundantly.
+  - shared/submission/lifecycle.py (submit_artwork): unchanged,
+    bump_activity=True on every successful attempt (first or reattempt) --
+    see that module's Decision D docstring.
+  - shared/submission/review_result.py: unchanged, continues to bump
     last_activity_at directly via frappe.db.set_value on its own
-    reward/completion branches -- both are submission-outcome events,
-    unaffected by this policy.
+    reward/completion branches.
+
+With this change, video, quiz, and submission activity all agree: "this
+unit's progress state changed in a way the student should see reflected"
+is exactly the condition that advances last_activity_at, and therefore
+exactly the condition that makes /progress/sync report something new.
+There is no remaining caller that relies on video/quiz NOT bumping this
+clock -- the original concern (submission-field false positives) does not
+apply, since completed_activities/current_learning_unit are meant to
+reflect video/quiz activity, not just submissions.
 
 award_points_by_name's bump_activity parameter has always existed with
 this meaning; award_points (the doc-mutating variant) carries the same
-parameter for parity.
+parameter for parity. Both default to True for any future caller that
+doesn't pass it explicitly -- every caller in this codebase now passes it
+explicitly regardless; see above for the full list.
 """
 
 from __future__ import annotations
@@ -151,25 +184,25 @@ def award_points(enrollment_doc, amount: int, bump_activity: bool = True) -> int
     caller is responsible for saving the doc, exactly as before.
 
     bump_activity controls whether enrollment_doc.last_activity_at is also
-    advanced to now(), in memory, as part of this same call:
-      - bump_activity=True (submission-outcome callers, e.g.
-        shared/submission/lifecycle.py::submit_artwork on every successful
-        attempt, first or reattempt -- see that module's Decision D):
-        last_activity_at is always bumped, even when amount is 0 (a
-        reattempt earns no points but must still advance last_activity_at
-        so sync's changed-detection sees it).
-      - bump_activity=False (video/quiz activity callers, e.g.
-        shared/progress/activities.py::submit_video_watched/submit_quiz):
-        points are still added as before, but last_activity_at is left
-        untouched -- a plain video watch or quiz attempt does not, on its
-        own, advance the enrollment's last_activity_at or trigger sync's
-        "something changed" signal. See module docstring for the full
-        policy.
+    advanced to now(), in memory, as part of this same call. See module
+    docstring ("LAST_ACTIVITY_AT POLICY (REVISED)") for the full current
+    policy and the bug that motivated it:
 
-    Defaults to True (bump) to match the historical behavior for any
-    caller that doesn't pass this explicitly -- but every caller in this
-    codebase now passes it explicitly; see module docstring for the full
-    list.
+      - bump_activity=True: last_activity_at is always bumped, even when
+        amount is 0 (e.g. a submission reattempt that earns no points
+        must still advance last_activity_at so sync's changed-detection
+        sees it). This is now the policy for every caller that records a
+        genuine, fresh activity -- video watched, quiz graded, or a
+        submission attempt (first or reattempt).
+      - bump_activity=False: points are still added, but last_activity_at
+        is left untouched. No current caller in this codebase passes
+        False -- it remains available for a future caller that genuinely
+        wants a silent point adjustment with no effect on sync's
+        changed-detection (e.g. a manual admin correction), but is not
+        used by the video/quiz/submission activity paths anymore.
+
+    Defaults to True to match the current policy for any caller that
+    doesn't pass this explicitly.
     """
     if amount:
         enrollment_doc.points = (enrollment_doc.points or 0) + amount
