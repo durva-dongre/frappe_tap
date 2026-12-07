@@ -1,3 +1,8 @@
+# ============================================================
+# File: tap_lms/shared/enrollment/unit_rotation.py
+# (full file, with fixes applied — changes marked below)
+# ============================================================
+
 from __future__ import annotations
 
 import frappe
@@ -20,7 +25,42 @@ def next_unit_for(program_enrollment_doc) -> str | None:
     """First/next unit for this student: walks the ordered sequence and
     returns the first unit that has no program-context Unit Progress row yet,
     or whose row isn't Completed. None if every unit is done or the course
-    has no units configured."""
+    has no units configured.
+
+    BUGFIX (this revision) -- self-healing stale unit_status on read:
+
+    Previously, the first unit found with `row.unit_status != "Completed"`
+    was reported as "next" purely off whatever unit_status happened to be
+    stored on that row -- even if every one of the row's three underlying
+    completion signals (video_watched, quiz graded, submission valid) had
+    already independently become true. If something wrote directly to
+    Submission.status / result_status / submission_validity without going
+    through shared.submission.review_result.handle_review_result
+    afterward (the one path that calls
+    shared.progress.unit_progress.recompute_unit_status_by_name), the
+    row's stored unit_status would simply never update -- and every
+    subsequent call to this function would keep reporting that same
+    already-finished unit as "next", forever, with no way to self-correct
+    short of some unrelated write happening to touch the row again (which
+    is exactly the incident this fixes -- see
+    shared/progress/unit_progress.py's module docstring for the full
+    history).
+
+    FIX: for the ONE row this function is about to report as "next" (not
+    every row -- see force_recompute_if_all_signals_met's own docstring
+    for why this is deliberately narrow), it now calls
+    shared.progress.unit_progress.force_recompute_if_all_signals_met,
+    which does one cheap, lightweight re-check of that row's three raw
+    signals and only performs a real recompute (one extra locked
+    read-write) if they are now all satisfied but the stored status
+    hasn't caught up yet. In the common case (a row that is genuinely not
+    yet complete) this costs one extra lightweight SQL read per call to
+    next_unit_for and nothing else. If the self-heal actually flips the
+    row to "Completed", this function continues its walk to the NEXT
+    unit in sequence instead of returning the now-stale-no-longer-next
+    unit, so a single next_unit_for() call fully resolves a self-heal in
+    one round trip rather than requiring the caller to call it twice.
+    """
     ordered = get_ordered_units_for_course_level(program_enrollment_doc.course_level)
     if not ordered:
         return None
@@ -31,10 +71,27 @@ def next_unit_for(program_enrollment_doc) -> str | None:
         if row.unit_type == "program"
     }
 
+    from shared.progress.unit_progress import force_recompute_if_all_signals_met
+
     for unit in ordered:
         row = progress_by_unit.get(unit)
-        if row is None or row.unit_status != "Completed":
+        if row is None:
             return unit
+
+        effective_status = row.unit_status
+        if effective_status != "Completed":
+            effective_status = force_recompute_if_all_signals_met(row.name, effective_status)
+            if effective_status == "Completed":
+                # Self-healed: keep this row's in-memory copy consistent
+                # with what was just persisted, in case the caller reads
+                # row.unit_status again later in the same request (e.g.
+                # shared/profile/sync.py builds completed_activities off
+                # the same in-memory row right after calling this).
+                row.unit_status = "Completed"
+
+        if effective_status != "Completed":
+            return unit
+
     return None
 
 

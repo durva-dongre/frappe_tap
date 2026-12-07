@@ -124,6 +124,60 @@ re-deriving that itself from raw fields. It has no effect on unit_status
 or course-completion logic, which are untouched and continue to be
 computed exactly as before by recompute_unit_status /
 recompute_unit_status_by_name.
+
+BUGFIX (this revision) -- stale unit_status / row-not-found handling:
+-----------------------------------------------------------------------
+Two related production issues motivated the changes in this revision:
+
+1. STALE unit_status NEVER SELF-HEALING: a Unit Progress row's three raw
+   completion signals (video_watched, is_quiz_graded, is_submission_valid)
+   could all independently become True -- most commonly because
+   Submission.submission_validity (or status/result_status) was written
+   directly by some caller OTHER than
+   shared.submission.review_result.handle_review_result (e.g. a manual/
+   ops correction, or a partial write that didn't finish) -- without
+   anything ever calling recompute_unit_status_by_name afterward. The
+   row's stored unit_status then stays "In Progress" forever, even though
+   by recompute's own logic it should already be "Completed". Nothing
+   previously re-checked this on a plain READ (e.g. next_unit_for), so
+   the row would never self-correct until some unrelated write happened
+   to touch it again.
+
+   FIX: shared.enrollment.unit_rotation.next_unit_for now calls a new,
+   cheap helper -- force_recompute_if_all_signals_met -- for exactly the
+   row it is about to report as "next" (not every row on every call,
+   which would be wasteful): if that row's three raw signals are already
+   all satisfied but its stored unit_status isn't "Completed" yet, it
+   recomputes right there, so the stored value becomes self-correcting on
+   read instead of requiring a console intervention. See that function's
+   own docstring below, and shared/enrollment/unit_rotation.py's
+   docstring for the read-path integration.
+
+2. recompute_unit_status_by_name SILENTLY MASQUERADING "ROW NOT FOUND" AS
+   "NOT STARTED": previously, if the SQL lookup inside
+   recompute_unit_status_by_name found zero rows for the given name (e.g.
+   because the name was stale/renamed, or simply wrong), the function
+   returned {"status": "Not Started", "just_completed": False} -- the
+   EXACT SAME SHAPE a genuinely-existing, never-touched row would
+   produce. A caller had no way to distinguish "this row legitimately has
+   no activity yet" from "this row name does not resolve to anything at
+   all" -- which, in a real incident, led directly to a confusing debug
+   session: a retried recompute call appeared to "succeed" (no
+   exception) while silently doing nothing, because it was being run
+   against a row name that no longer existed.
+
+   FIX: recompute_unit_status_by_name now raises
+   shared.errors.NotFound (with error_code="unit_progress_row_not_found")
+   when the row lookup finds nothing, instead of returning a
+   look-alike "Not Started" result. This is a deliberate, narrow
+   behavior change -- every real caller in this codebase
+   (shared/submission/review_result.py::handle_review_result) only ever
+   calls this with a `name` it just read from a Unit Progress row that
+   demonstrably exists (row["name"]), so this can only ever raise for a
+   genuinely stale/invalid name, which is exactly the condition that
+   should be loud rather than silently swallowed. Console/ad-hoc callers
+   must now catch this explicitly rather than silently misreading a
+   not-found as "Not Started".
 """
 
 from __future__ import annotations
@@ -133,7 +187,7 @@ from typing import Optional, TypedDict
 
 import frappe
 
-from shared.errors import InvalidInput
+from shared.errors import InvalidInput, NotFound
 from shared.submission.status import is_submission_complete
 
 VALID_UNIT_TYPES = ("program", "event")
@@ -310,6 +364,82 @@ def completed_activities_for_row(row) -> list[str]:
     return completed
 
 
+def all_completion_signals_met(row) -> bool:
+    """True iff video_watched AND is_quiz_graded AND is_submission_valid
+    are all True for this row (accepts either a Frappe child-row object or
+    a plain dict, same dual-shape support as completed_activities_for_row
+    above). This is exactly recompute's own "should this unit be
+    Completed" predicate, pulled out as its own named function so
+    force_recompute_if_all_signals_met (below) and
+    recompute_unit_status_by_name / recompute_unit_status (further below)
+    all share one definition instead of three independently-maintained
+    copies of the same `and` chain."""
+    video_watched = row.video_watched if hasattr(row, "video_watched") else row.get("video_watched")
+    return bool(video_watched) and is_quiz_graded(row) and is_submission_valid(row)
+
+
+def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) -> str:
+    """Defensive, read-path self-heal: if `current_unit_status` (the
+    caller's already-known, possibly-stale value for this row) is not
+    already "Completed", but a fresh re-check of the row's three raw
+    completion signals shows they are now ALL satisfied, this calls
+    recompute_unit_status_by_name(row_name) to bring the stored
+    unit_status back in line with reality, and returns the resulting,
+    corrected status string. Otherwise returns current_unit_status
+    unchanged, with NO extra DB write or lock taken -- the common case
+    (a row that is genuinely not yet complete, or is already correctly
+    marked Completed) costs nothing beyond this function's own read.
+
+    This exists because nothing previously re-validated a row's stored
+    unit_status against its own underlying signals on a plain read path
+    (e.g. shared.enrollment.unit_rotation.next_unit_for) -- a row left
+    stale by, say, a direct write to Submission.submission_validity that
+    bypassed shared.submission.review_result.handle_review_result would
+    otherwise stay stuck at "In Progress" forever, with no code path ever
+    noticing the signals had all become true, until some unrelated write
+    happened to touch the row again. See this module's own docstring,
+    section "BUGFIX (this revision)", for the full incident this fixes.
+
+    Deliberately narrow in scope: this does ONE fresh signal check (via
+    find_unit_progress_row_by_name_global, a lightweight direct SQL read,
+    not a full doc load) and, only if warranted, ONE call to
+    recompute_unit_status_by_name -- it is not a general "rescan every
+    row" sweep, and callers should use it only for the one row they are
+    about to report as authoritative (see
+    shared.enrollment.unit_rotation.next_unit_for's own call site), not
+    in a loop over every row on every read.
+
+    Swallows (logs and ignores) any error raised by the fresh row lookup
+    or by recompute_unit_status_by_name itself -- including the new
+    NotFound this module's recompute_unit_status_by_name now raises for a
+    row name that no longer resolves to anything (see this module's own
+    docstring) -- because this helper is a best-effort self-heal running
+    on an ordinary READ path (next_unit_for), and a reporting/consistency
+    hiccup here must never turn a read into a 500. If the self-heal fails
+    for any reason, this simply falls back to current_unit_status, i.e.
+    exactly the behavior before this revision.
+    """
+    if current_unit_status == "Completed":
+        return current_unit_status
+
+    try:
+        fresh = find_unit_progress_row_by_name_global(row_name)
+        if not fresh:
+            return current_unit_status
+        if not all_completion_signals_met(fresh):
+            return current_unit_status
+        result = recompute_unit_status_by_name(row_name)
+        return result["status"]
+    except Exception:
+        frappe.logger().warning(
+            f"force_recompute_if_all_signals_met: self-heal recompute failed "
+            f"for unit_progress_row_name={row_name!r}; falling back to the "
+            f"previously-stored unit_status={current_unit_status!r}",
+            exc_info=True,
+        )
+        return current_unit_status
+
+
 def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResult:
     """Returns {"status": <resulting unit_status string>, "just_completed":
     <bool>} -- just_completed is True iff THIS call is what flipped the
@@ -321,6 +451,19 @@ def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResu
     `SELECT ... FOR UPDATE` row lock taken at the top of this function --
     see module docstring's concurrency section for why this is required
     for just_completed's exactly-once guarantee to actually hold.
+
+    BUGFIX (this revision): previously, if the row lookup found nothing
+    (unit_progress_row_name does not resolve to any existing row -- e.g.
+    stale, renamed, or simply wrong), this function returned
+    {"status": "Not Started", "just_completed": False} -- indistinguishable
+    from a genuinely-existing, never-touched row. It now raises
+    shared.errors.NotFound (error_code="unit_progress_row_not_found")
+    instead. Every real production caller (handle_review_result) only
+    ever calls this with a name it just read off an existing row, so this
+    can only fire for a genuinely stale/invalid name -- exactly the
+    condition that should surface loudly rather than silently masquerade
+    as "Not Started". See module docstring for the full incident this
+    fixes. Ad-hoc/console callers must catch NotFound explicitly now.
     """
     row = frappe.db.sql(
         f"""
@@ -334,7 +477,12 @@ def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResu
         as_dict=True,
     )
     if not row:
-        return {"status": "Not Started", "just_completed": False}
+        raise NotFound(
+            f"Unit Progress row {unit_progress_row_name!r} does not exist "
+            f"(it may have been renamed/replaced by a parent-document save, "
+            f"or the name was never valid) -- cannot recompute its status",
+            error_code="unit_progress_row_not_found",
+        )
     row = row[0]
 
     old_status = row.unit_status
