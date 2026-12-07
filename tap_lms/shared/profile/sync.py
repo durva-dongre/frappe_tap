@@ -181,10 +181,13 @@ def _promote_deferred_units_to_completed(pe) -> dict:
 def _is_same_ist_calendar_day(dt) -> bool:
     """True iff `dt` (a naive datetime, Frappe's own storage convention --
     see module-level note in _find_last_submission_row) falls on the same
-    IST calendar day as right now. Used by the same-day last_submission
-    fallback below. Returns False for a None/falsy dt rather than raising,
-    since a submission with no modified/created_at timestamp should never
-    be treated as "today" by default."""
+    IST calendar day as right now. Not currently used by
+    _find_last_submission_row (see TEMPORARY CHANGE note on that
+    function), but kept in place since other code may still reference it
+    and this is meant to be a reversible, temporary change. Returns False
+    for a None/falsy dt rather than raising, since a submission with no
+    modified/created_at timestamp should never be treated as "today" by
+    default."""
     if not dt:
         return False
     now_ist = datetime.now(_IST)
@@ -228,78 +231,42 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
     as `last_submission`, or (None, False) if there is nothing to report
     at all.
 
-    STEP 1 -- STRICT, EPOCH-GATED LOOKUP (unchanged behavior): the
-    student's most recently UPDATED submission that (a) belongs to the
-    CURRENTLY ACTIVE ProgramEnrollment, and (b) has actually changed
-    since last_updated_epoch (`modified > last_updated_epoch` in SQL).
-    If this finds a row, it is returned with is_fallback=False -- this is
-    the original, "genuinely new by the epoch comparison" case, exactly
-    as before this revision.
+    TEMPORARY CHANGE: this function previously gated `last_submission` on
+    `last_updated_epoch` -- a strict, epoch-gated lookup first (only a
+    submission that has actually changed since last_updated_epoch), with
+    a same-day fallback if that found nothing. That gating is DISABLED
+    for now: this always returns the single most recent Submission for
+    this enrollment (regardless of its own modified time, regardless of
+    last_updated_epoch, regardless of what calendar day it falls on, and
+    regardless of its own status being terminal or not), tagged as
+    is_fallback=True so existing callers keep attaching the
+    "stale_resurface": True flag the same way they already did for the
+    old same-day-fallback case. last_updated_epoch is accepted but
+    unused, so the function signature and every call site are unchanged.
 
-    STEP 2 -- SAME-DAY FALLBACK (NEW in this revision): if step 1 finds
-    nothing (the strict cutoff excluded everything), this looks up the
-    single most recent submission for this enrollment with NO cutoff at
-    all, and resurfaces it anyway -- regardless of whether it matches the
-    epoch -- as long as:
-      (a) it falls on today's IST calendar day, AND
-      (b) its own `status` is terminal (Completed or Failed) -- i.e. it
-          has actually finished being processed, whatever the outcome.
+    This is intended to be reverted: restore the original two-step
+    behavior (strict epoch-gated lookup via
+    _query_last_submission(program_enrollment_name,
+    since_epoch=last_updated_epoch or 0), falling back only when that
+    finds nothing to the same-day/terminal-status check via
+    _is_same_ist_calendar_day and fallback_row.get("status") in
+    ("Completed", "Failed")) once this temporary behavior is no longer
+    needed.
 
-    This closes a real, structural gap in the strict cutoff alone:
-    last_updated_epoch is a CLIENT-SUPPLIED value that can legitimately
-    advance for reasons that have nothing to do with this particular
-    submission (any other video/quiz/submission activity bumps
-    pe.last_activity_at, which is what the client's locally-stored
-    last_updated_epoch tracks). Once last_updated_epoch has moved past a
-    submission's own `modified` timestamp for ANY reason, the strict
-    `modified > cutoff` filter excludes that submission from every
-    subsequent sync call FOREVER, even though the client may never have
-    actually received that submission's data on the call where it first
-    became stale. The fallback here guarantees that, as long as it is
-    still the same day, a terminal submission is never permanently lost
-    to this edge case -- the student always gets to see it, at the cost
-    of occasionally resurfacing a submission the client may have in fact
-    already seen (which is why this is tagged "stale_resurface": True on
-    the wire -- see _build_submission_block's caller in get_sync_payload
-    below -- so the client can avoid re-notifying/re-toasting for a
-    resurface it already displayed earlier today).
-
-    SCOPE OF "terminal" FOR THE FALLBACK: deliberately status in
-    (Completed, Failed) -- ANY terminal submission, not only a
-    valid/reward-eligible one. A same-day submission that finished
-    grading as invalid/Failed is just as important for the student to
-    see (so they know to reattempt) as one that graded valid; narrowing
-    the fallback to only reward-eligible submissions would silently hide
-    exactly the case (an invalid same-day result) where the student most
-    needs a clear signal. A submission still "Pending"/"Processing" is
-    NOT resurfaced by the fallback -- there is nothing final to show yet,
-    and resurfacing an in-flight submission on every sync call while it
-    processes would be noise, not a fix.
-
-    Both steps remain scoped to program_enrollment_name (the CURRENTLY
-    ACTIVE enrollment) exactly as before -- see this function's original
-    docstring reasoning, preserved: this excludes submissions left over
-    from a prior/inactive enrollment, and event-track submissions
-    anchored to a past enrollment are still never surfaced here (event
-    resume state is reported exclusively via
+    Both before and after this temporary change, lookups remain scoped to
+    program_enrollment_name (the CURRENTLY ACTIVE enrollment): this
+    excludes submissions left over from a prior/inactive enrollment, and
+    event-track submissions anchored to a past enrollment are still never
+    surfaced here (event resume state is reported exclusively via
     shared.events.enrollment.is_enrolled, per API_Reference.md §8.2).
 
     "submission_validity" is included in fields so _build_submission_block
     can pass it through to the wire shape unchanged.
     """
-    strict_row = _query_last_submission(program_enrollment_name, since_epoch=last_updated_epoch or 0)
-    if strict_row:
-        return strict_row, False
-
-    fallback_row = _query_last_submission(program_enrollment_name, since_epoch=0)
-    if (
-        fallback_row
-        and fallback_row.get("status") in ("Completed", "Failed")
-        and _is_same_ist_calendar_day(fallback_row.get("modified") or fallback_row.get("created_at"))
-    ):
-        return fallback_row, True
-
-    return None, False
+    row = _query_last_submission(program_enrollment_name, since_epoch=0)
+    if not row:
+        return None, False
+    return row, True
 
 
 def _grading_award_for_submission(sub: dict) -> tuple[int, int]:
@@ -523,17 +490,17 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     independent of whether the owning unit's overall unit_status has been
     promoted to "Completed" yet.
 
-    LAST_SUBMISSION -- SAME-DAY FALLBACK (this revision): the
-    changed:false early-return path now ALSO checks for a same-day
-    fallback submission (see _find_last_submission_row's own docstring,
-    "STEP 2") before returning, so a valid-but-epoch-stale submission from
-    earlier today is never silently dropped just because nothing else
-    about the enrollment's activity clock moved on this particular call.
-    When found, it is attached under "last_submission" with an additional
-    "stale_resurface": True flag, so the client can tell this delivery
-    apart from a genuinely brand-new event (and, for example, avoid
-    showing a duplicate push-notification-style toast for something it
-    may have already rendered earlier the same day).
+    LAST_SUBMISSION -- TEMPORARY, ALWAYS-LATEST BEHAVIOR: _find_last_
+    submission_row no longer gates last_submission on last_updated_epoch
+    at all (see that function's own "TEMPORARY CHANGE" docstring) --
+    every call to get_sync_payload, whether or not anything else has
+    changed, now attaches whatever the single most recent submission for
+    this enrollment is, tagged "stale_resurface": True so the client can
+    tell this apart from (what used to be) a genuinely brand-new event.
+    This applies on BOTH the changed:false early-return path below and
+    the changed:true path further down -- in both cases last_submission
+    is simply "the latest submission there is," independent of this
+    call's own last_updated_epoch.
     """
     pe = get_active_program_enrollment(student_id)
 
@@ -549,11 +516,9 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         if status_just_changed:
             payload["status"] = pe.status
 
-        # Same-day fallback: even on an otherwise "nothing changed" call,
-        # a terminal submission from earlier today that the strict epoch
-        # filter can no longer see must still reach the client. See
-        # _find_last_submission_row's own docstring, "STEP 2", for why
-        # this gap exists and what this closes.
+        # TEMPORARY: always attach the true latest submission here too,
+        # not only a same-day one. See _find_last_submission_row's own
+        # docstring.
         fallback_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
         if fallback_submission and is_fallback:
             own_epoch = int(fallback_submission.modified.timestamp()) if fallback_submission.modified else current_epoch
@@ -609,11 +574,10 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
             "updated_at": own_epoch,
         }
         if is_fallback:
-            # Same-day fallback also applies on the "changed: True" path:
-            # the submission resurfaced here may not be what actually made
-            # current_epoch advance (e.g. a promotion or an unrelated video
-            # watch is what changed), so flag it exactly the same way the
-            # changed:false branch above does.
+            # TEMPORARY: _find_last_submission_row now always reports
+            # is_fallback=True (see that function's own docstring), so
+            # this flag is now set on every call that finds a submission
+            # at all, not only a same-day resurface.
             payload["last_submission"]["stale_resurface"] = True
         _mark_feedback_viewed_if_pending(pe)
     return payload
@@ -669,15 +633,13 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
     row's unit_status -- so this row must already be promoted by the time
     that read happens).
 
-    SAME-DAY FALLBACK: this entrypoint has never had its own cutoff-
-    independent "has anything changed" concept in the same shape
-    get_sync_payload does (it always reports has_update: False/True purely
-    off whether _find_last_submission_row finds anything past
-    last_updated_epoch) -- this revision extends it the same way: when
-    the strict lookup finds nothing, the same-day fallback inside
-    _find_last_submission_row is tried automatically (since this calls
-    the same function), so a same-day terminal submission is still
-    reported here too, tagged "stale_resurface": True.
+    TEMPORARY, ALWAYS-LATEST BEHAVIOR: this entrypoint always reported
+    has_update purely off whether _find_last_submission_row found
+    anything past last_updated_epoch. Since that function no longer
+    applies any epoch gating (see its own "TEMPORARY CHANGE" docstring),
+    this now reports has_update: True and attaches last_submission
+    whenever ANY submission exists for the enrollment at all, tagged
+    "stale_resurface": True, regardless of last_updated_epoch.
     """
     pe = get_active_program_enrollment(student_id)
 
@@ -746,6 +708,10 @@ def get_profile_select_payload(student_id: str) -> dict:
     per-activity done/pending state for that unit, the moment a student
     logs in (redeem_magic_link / select_profile) as well as on every
     subsequent sync call.
+
+    This entrypoint does not attach last_submission at all (it never has
+    -- see tap_app/api/auth.py's own resume-payload shape), so it is
+    unaffected by the temporary _find_last_submission_row change above.
     """
     pe = get_active_program_enrollment(student_id)
 
