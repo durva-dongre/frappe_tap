@@ -14,10 +14,50 @@ from shared.progress.unit_progress import (
 )
 from shared.enrollment.unit_rotation import is_course_complete, next_unit_for
 from shared.enrollment.enrollment import mark_course_completed
-from shared.submission.status import is_reward_eligible, is_submission_complete
+from shared.submission.status import is_reward_eligible, is_submission_complete, is_reward_eligible_and_valid
 
 _PROGRAM_ENROLLMENT_TABLE = "tabProgramEnrollment"
 _PROGRAM_ENROLLMENT_DOCTYPE = "ProgramEnrollment"
+
+
+def _doctype_submission_id(submission_doc) -> str:
+    """Returns the Submission doctype's own primary key (`name`) directly
+    -- never derived from submission_url/object_key, never going through
+    resolve_wire_submission_id. This is intentionally a DIFFERENT
+    identifier than the one returned by submission.list/get, progress.sync,
+    and submit_artwork, which all still return the Worker-shaped id via
+    resolve_wire_submission_id -- unchanged, out of scope. Scoped to this
+    file's own outcome dict only.
+
+    submission_doc is always a live, loaded frappe.get_doc("Submission", ...)
+    document by the time this is called (see review_webhook.py's
+    review_result_webhook, which loads it before calling
+    handle_review_result) -- .name is therefore guaranteed non-empty for
+    any real call. The guard below only protects against a theoretical
+    malformed/unsaved doc reaching this function, converting a silent
+    None on the wire into a clear, loud failure instead.
+    """
+    sub_id = getattr(submission_doc, "name", None)
+    if not sub_id:
+        frappe.throw("handle_review_result: submission_doc has no name")
+    return sub_id
+
+
+def _activate_enrollment_if_inactive(program_enrollment_name: str) -> None:
+    """Loads the enrollment doc, applies the same 'default'/'no_activity'
+    -> 'active' flip shared.enrollment.enrollment.activate_if_inactive
+    already defines, and persists it via a targeted set_value (not a full
+    doc.save()) so this never touches any other in-flight field on the
+    doc. No-op for active/paused/manual/completed/dropped -- matches
+    activate_if_inactive's own contract exactly (it never touches those
+    statuses)."""
+    from shared.enrollment.enrollment import activate_if_inactive
+    pe_doc = frappe.get_doc(_PROGRAM_ENROLLMENT_DOCTYPE, program_enrollment_name)
+    if activate_if_inactive(pe_doc):
+        frappe.db.set_value(
+            _PROGRAM_ENROLLMENT_DOCTYPE, program_enrollment_name,
+            "status", pe_doc.status, update_modified=False,
+        )
 
 
 def handle_review_result(submission_doc) -> dict:
@@ -42,6 +82,24 @@ def handle_review_result(submission_doc) -> dict:
     scored submission for unit/track completion purposes
     (is_submission_complete), even though it never earns the points/gems
     bonus (is_reward_eligible).
+
+    REWARD GATE (this revision): is_rewardable now ALSO requires
+    submission_doc.submission_validity to independently say "valid"
+    (case-insensitive), via shared.submission.status.
+    is_reward_eligible_and_valid. A submission whose result_status is
+    "Success - Original" but whose submission_validity is "invalid" (or
+    blank/None) is no longer rewarded. This does not change
+    is_submission_complete's own gate for unit/course completion, which
+    is unaffected and untouched -- a flagged-but-complete, or an
+    otherwise-complete-but-not-"valid" submission can still finish the
+    unit even when it is never rewarded.
+
+    STAGE/STATUS UPDATE (this revision): the stage flip to
+    "feedback_tobe_viewed" (_mark_feedback_tobe_viewed) and the enrollment
+    auto-activation (_activate_enrollment_if_inactive) now run ONLY
+    inside the is_rewardable branch, not unconditionally at the end of
+    this function as before. An invalid/non-rewarded submission no longer
+    moves the enrollment's stage or status.
 
     SUBMISSION_THIS_WEEK: this function is the SOLE increment site for
     ProgramEnrollment.submission_this_week, firing on every call to this
@@ -84,10 +142,13 @@ def handle_review_result(submission_doc) -> dict:
       An event-track row completing never evaluates or reports
       course_completed / next_learning_unit_id at all -- course
       completion is a program-track-only concept.
+    This block is NOT nested inside the reward branch -- it runs
+    independently, exactly as before.
     """
-    submission_id = submission_doc.name
+    submission_id = _doctype_submission_id(submission_doc)
     result_status = submission_doc.result_status
     status = submission_doc.status
+    submission_validity = submission_doc.submission_validity
 
     row = find_unit_progress_row_for_submission(submission_id)
     outcome = {
@@ -109,10 +170,19 @@ def handle_review_result(submission_doc) -> dict:
     if row:
         status_result = recompute_unit_status_by_name(row["name"])
 
-    is_rewardable = status == "Completed" and is_reward_eligible(result_status)
+    # CHANGED: combined gate -- result_status reward-eligible AND
+    # submission_validity == 'valid' (case-insensitive). Both required.
+    is_rewardable = status == "Completed" and is_reward_eligible_and_valid(result_status, submission_validity)
     is_program_row = bool(row and row.get("unit_type") == "program")
 
-    # ── Unit / course completion ─────────────────────────────────────────
+    # ── Unit / course completion -- UNCHANGED, still driven purely by
+    #    recompute_unit_status_by_name's own video+quiz+submission-validity
+    #    check (shared/progress/unit_progress.py::is_submission_valid uses
+    #    is_submission_complete, i.e. Success-Original OR Success-Flagged --
+    #    NOT the stricter is_reward_eligible_and_valid gate above). A
+    #    flagged-but-complete, or an otherwise-complete-but-not-"valid"
+    #    submission can still finish the unit even when it is never
+    #    rewarded. This block is NOT nested inside the reward branch. ──
     if status_result and status_result["just_completed"] and program_enrollment_name:
         outcome["unit_status"] = status_result["status"]
         outcome["unit_completed"] = True
@@ -125,7 +195,7 @@ def handle_review_result(submission_doc) -> dict:
                 outcome["course_completed"] = False
                 outcome["next_learning_unit_id"] = next_unit_for(pe_doc)
 
-    # ── Reward branch (points/gems) ──────────────────────────────────────
+    # ── Reward branch -- ONLY fires when is_rewardable (now validity-gated) ──
     if is_rewardable and program_enrollment_name:
         if not _already_rewarded(submission_id):
             points = points_for_submission_review_valid()
@@ -135,11 +205,8 @@ def handle_review_result(submission_doc) -> dict:
             new_gems_total = award_gems_by_name(program_enrollment_name, gems)
 
             frappe.db.set_value(
-                _PROGRAM_ENROLLMENT_DOCTYPE,
-                program_enrollment_name,
-                "last_activity_at",
-                frappe.utils.now_datetime(),
-                update_modified=False,
+                _PROGRAM_ENROLLMENT_DOCTYPE, program_enrollment_name,
+                "last_activity_at", frappe.utils.now_datetime(), update_modified=False,
             )
 
             _mark_rewarded(submission_id)
@@ -149,17 +216,27 @@ def handle_review_result(submission_doc) -> dict:
             outcome["gems_awarded"] = gems
             outcome["points_total"] = new_points_total
             outcome["gems_total"] = new_gems_total
+
+            # NEW: stage -> feedback_tobe_viewed AND status -> active,
+            # ONLY on an actual reward. Previously this ran unconditionally
+            # at the end of the function regardless of validity.
+            _mark_feedback_tobe_viewed(program_enrollment_name)
+            _activate_enrollment_if_inactive(program_enrollment_name)
+            outcome["stage_updated"] = "feedback_tobe_viewed"
     elif status_result and status_result["just_completed"] and program_enrollment_name:
+        # Unit completed but not reward-eligible (flagged / invalid /
+        # not yet valid) -- still bump last_activity_at so sync reflects
+        # the completion, but do NOT touch stage/status.
         frappe.db.set_value(
-            _PROGRAM_ENROLLMENT_DOCTYPE,
-            program_enrollment_name,
-            "last_activity_at",
-            frappe.utils.now_datetime(),
-            update_modified=False,
+            _PROGRAM_ENROLLMENT_DOCTYPE, program_enrollment_name,
+            "last_activity_at", frappe.utils.now_datetime(), update_modified=False,
         )
 
-    if program_enrollment_name:
-        _mark_feedback_tobe_viewed(program_enrollment_name)
+    # REMOVED: the old unconditional
+    #     if program_enrollment_name:
+    #         _mark_feedback_tobe_viewed(program_enrollment_name)
+    # that ran regardless of validity -- stage now only moves inside the
+    # is_rewardable branch above.
 
     return outcome
 

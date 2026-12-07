@@ -23,6 +23,12 @@ set of result statuses:
 
 Call the one that matches what you're deciding. Do not use either name to
 answer the other question.
+
+ADDITIVE (this revision): is_validity_valid and is_reward_eligible_and_valid
+below are NEW predicates. They do not modify is_reward_eligible or
+is_submission_complete in any way -- every existing caller of those two
+functions (shared/profile/sync.py, shared/progress/unit_progress.py,
+shared/internal/magic_link.py) keeps behaving exactly as before.
 """
 
 from __future__ import annotations
@@ -51,6 +57,26 @@ def is_reward_eligible(result_status: str) -> bool:
 
 def is_terminal(status: str) -> bool:
     return status in TERMINAL_STATUSES
+
+
+def is_validity_valid(submission_validity: str | None) -> bool:
+    """Case-insensitive check against Submission.submission_validity.
+    Data in the wild can be 'Valid'/'valid'/'Invalid'/'invalid'/''/None --
+    only the literal string 'valid' (any case, trimmed) counts. '', None,
+    'Invalid' all return False. This is the ONLY place this comparison is
+    defined; callers must use this function rather than re-inlining
+    .lower() == 'valid' at the call site."""
+    return bool(submission_validity) and submission_validity.strip().lower() == "valid"
+
+
+def is_reward_eligible_and_valid(result_status: str, submission_validity: str | None) -> bool:
+    """The real reward gate for handle_review_result: result_status must
+    be reward-eligible (Success - Original) AND submission_validity must
+    independently say 'valid' (case-insensitive). Both are required --
+    neither alone is sufficient. Does not replace is_reward_eligible
+    (still used elsewhere, e.g. shared/profile/sync.py's own grading-award
+    recovery) -- this is an additive, new predicate."""
+    return is_reward_eligible(result_status) and is_validity_valid(submission_validity)
 
 
 # Deprecated: old name, old (broader) meaning. Kept only so any existing
