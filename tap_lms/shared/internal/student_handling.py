@@ -7,8 +7,9 @@ non-doctype whitelisted endpoints (ops/automation hooks called from Apps
 Script and similar external scripts, as opposed to doctype controller logic).
 Add further internal endpoints as new files in this same folder.
 
-This file (student_handling.py) covers student bulk-onboarding and the
-test-student reset flow. It exposes four whitelisted endpoints:
+This file (student_handling.py) covers student bulk-onboarding, the
+test-student reset flow, and a test-only "force last submission
+valid/invalid" flow. It exposes five whitelisted endpoints:
 
   - onboard_students    : create/update Student records and their
                           ProgramEnrollment documents, in bulk, from a list
@@ -35,13 +36,61 @@ test-student reset flow. It exposes four whitelisted endpoints:
                           system, oldest first. Used to backfill a Tracker
                           sheet with pre-existing manually-created accounts.
 
+  - set_last_submission_validity (NEW):
+                          Test-only helper. For each given Student ID,
+                          resolves that student's single most recently
+                          updated Submission (scoped to their active
+                          ProgramEnrollment, same scoping
+                          shared.profile.sync._find_last_submission_row
+                          uses), force-writes its validity fields
+                          (status="Completed", result_status, and
+                          submission_validity), and then calls the EXACT
+                          same production reward/grading pipeline
+                          (shared.submission.review_result.handle_review_result)
+                          that the real RabbitMQ feedback consumer calls
+                          once grading finishes for real. This is NOT a
+                          shortcut/simulation of that flow -- it IS that
+                          flow, run against a submission whose fields were
+                          set by hand instead of by the grading pipeline.
+                          So flipping a submission to "valid" via this
+                          endpoint genuinely:
+                            - awards points_submission_review_valid points
+                              and gems_submission_review_valid gems (once,
+                              guarded by the same
+                              feedback_ready_processed_at idempotency flag
+                              production uses -- calling this twice for an
+                              already-rewarded submission is a safe no-op
+                              on the reward side, exactly like production),
+                            - bumps the owning ProgramEnrollment's
+                              last_activity_at (so /progress/sync picks up
+                              the change),
+                            - flips ProgramEnrollment.stage to
+                              "feedback_tobe_viewed" and auto-activates the
+                              enrollment if it was "default"/"no_activity",
+                            - recomputes the owning Unit Progress row's
+                              unit_status, and -- for a program-track row --
+                              checks/marks course completion, exactly as
+                              production grading would.
+                          Flipping to "invalid" force-writes the same
+                          fields to a non-rewarding combination and still
+                          runs handle_review_result, so unit-completion
+                          bookkeeping (is_submission_complete) and the
+                          weekly submission_this_week counter are updated
+                          the same way a real "Failed"/invalid grading
+                          result would update them -- it just never
+                          reaches the reward branch.
+
 Auth: all endpoints are plain @frappe.whitelist() methods and rely on
 standard Frappe API key/secret auth (Authorization: token <key>:<secret>).
 Create a dedicated Frappe User for Apps Script and grant it a role with
 create/write permission on Student and ProgramEnrollment, plus delete
 permission on Submission for reset_students to work, and read permission on
 State/District/School/Batch/Course Level/TAP Language for the Link
-validations below to succeed.
+validations below to succeed. set_last_submission_validity additionally
+needs write permission on Submission (it force-writes
+status/result_status/submission_validity there) -- the same permission
+reset_students already requires for delete, so no separate grant is
+usually needed.
 
 Both endpoints accept and return plain JSON-serializable data only, and
 never raise on a per-row failure -- each row's outcome is reported back so
@@ -597,6 +646,246 @@ def _get_one_student_detail(student_id):
     )
 
     return row
+
+
+# ---------------------------------------------------------------------------
+# Set last-submission validity (test-only, drives the REAL reward/grading
+# pipeline via shared.submission.review_result.handle_review_result)
+# ---------------------------------------------------------------------------
+#
+# WHY THIS GOES THROUGH handle_review_result RATHER THAN JUST SETTING FIELDS:
+#
+# Just writing Submission.result_status/submission_validity and stopping
+# there would NOT reproduce what a real grading result does -- none of
+# the following would happen:
+#   - points_submission_review_valid points / gems_submission_review_valid
+#     gems awarded (shared.progress.rewards)
+#   - ProgramEnrollment.last_activity_at bumped (so /progress/sync reports
+#     the change)
+#   - ProgramEnrollment.stage flipped to "feedback_tobe_viewed" (and the
+#     enrollment auto-activated out of default/no_activity)
+#   - the owning Unit Progress row's unit_status recomputed, and -- for a
+#     program-track row -- course completion checked/marked
+#
+# All of the above is exactly what
+# shared.submission.review_result.handle_review_result already does, and
+# is the SAME function tap_app/api/review_webhook.py calls for a real
+# external grading callback, and the SAME function
+# feedback_handler/feedback_consumer.py calls (via the tapapp path) once a
+# real RabbitMQ feedback message is processed. So this endpoint:
+#
+#   1. Resolves the target student's single most recently updated
+#      Submission, scoped to their ACTIVE ProgramEnrollment -- the exact
+#      same scoping shared.profile.sync._find_last_submission_row uses,
+#      so "last submission" means the same thing here as it does on
+#      /progress/sync and /progress/last_submission.
+#   2. Force-writes that submission's status / result_status /
+#      submission_validity fields directly (frappe.db.set_value, bypassing
+#      validation -- this is a test-only override, same spirit as
+#      reset_students's own direct writes).
+#   3. Calls handle_review_result(submission_doc) -- the real pipeline --
+#      and returns its outcome dict unchanged, plus a few fields of its
+#      own context (which submission was targeted, what was force-written).
+#
+# "valid"   -> status="Completed", result_status="Success - Original",
+#              submission_validity="valid"  (the ONLY combination that is
+#              both reward_eligible AND validity_valid -- see
+#              shared.submission.status.is_reward_eligible_and_valid).
+# "invalid" -> status="Completed", result_status="Failed",
+#              submission_validity="invalid". Submission.result_status's
+#              own Select options are Pending/Success - Original/
+#              Success - Flagged/Failed (shared/submission/status.py) --
+#              "Failed" is the correct, schema-legal value for "graded,
+#              not valid", and is neither reward-eligible
+#              (is_reward_eligible) nor completion-eligible
+#              (is_submission_complete), so flipping to "invalid" updates
+#              unit-completion bookkeeping exactly as a real failed review
+#              would (i.e. it does NOT complete the unit), while still
+#              incrementing submission_this_week via handle_review_result's
+#              own unconditional increment for program-context rows.
+
+
+def _find_last_submission_for_student(student_id):
+    """Resolves (pe_name, submission_row_dict_or_None) for this student's
+    single most recently updated Submission, scoped to their currently
+    ACTIVE ProgramEnrollment -- same scoping as
+    shared.profile.sync._find_last_submission_row, minus that function's
+    `last_updated_epoch` cutoff (this endpoint always wants the single
+    latest submission, regardless of whether a caller has "already seen"
+    it)."""
+    from shared.enrollment.active_batch import get_active_program_enrollment_name
+
+    pe_name = get_active_program_enrollment_name(student_id)
+
+    rows = frappe.get_all(
+        "Submission",
+        filters={"program_enrollment": pe_name},
+        fields=["name", "status", "result_status", "submission_validity",
+                "modified", "created_at"],
+        order_by="modified desc, created_at desc",
+        limit_page_length=1,
+    )
+    return pe_name, (rows[0] if rows else None)
+
+
+_VALIDITY_FIELD_VALUES = {
+    "valid": {
+        "status": "Completed",
+        "result_status": "Success - Original",
+        "submission_validity": "valid",
+    },
+    "invalid": {
+        "status": "Completed",
+        "result_status": "Failed",
+        "submission_validity": "invalid",
+    },
+}
+
+
+@frappe.whitelist()
+def set_last_submission_validity(student_ids, validity):
+    """
+    Test-only: for each given Student ID, force-writes their single most
+    recently updated Submission's status/result_status/submission_validity
+    to the combination for `validity` ("valid" or "invalid"), then runs
+    that submission through the REAL grading pipeline
+    (shared.submission.review_result.handle_review_result) -- see the
+    block comment above this function for exactly what that does and why
+    this doesn't just set fields and stop.
+
+    `student_ids` is a list of Student doc names, or a JSON string of such
+    a list. `validity` is a single string, "valid" or "invalid", applied
+    to every student in the batch.
+
+    A student with no active ProgramEnrollment, or with an active
+    enrollment but no Submission at all yet, is reported as a per-row
+    failure (ok: False) rather than aborting the batch -- same
+    per-row-failure style as every other endpoint in this file.
+
+    Calling this twice in a row for the same student with validity="valid"
+    is safe: handle_review_result's own feedback_ready_processed_at guard
+    means the SECOND call reports rewarded: False / points_awarded: 0 /
+    gems_awarded: 0 (no double award), exactly as a real duplicate grading
+    delivery would be handled -- this endpoint does not try to hide or
+    work around that; it is correct behavior to carry through to callers
+    so Apps Script's status column can show it accurately.
+
+    Returns:
+        {
+            "summary": {"total": N, "ok": N, "failed": N},
+            "results": [
+                {
+                    "student": "ST00000123",
+                    "ok": true/false,
+                    "submission": "<Submission.name>" or null,
+                    "validity_applied": "valid" | "invalid" | null,
+                    "review_result": {...} or null,  # handle_review_result's
+                                                       # own outcome dict,
+                                                       # unchanged
+                    "error": null or "message"
+                },
+                ...
+            ]
+        }
+    """
+    from shared.submission.review_result import handle_review_result
+    from shared.errors import SharedError
+
+    student_ids = _as_list(student_ids)
+    validity = cstr(validity).strip().lower()
+    if validity not in _VALIDITY_FIELD_VALUES:
+        frappe.throw("validity must be 'valid' or 'invalid'")
+
+    field_values = _VALIDITY_FIELD_VALUES[validity]
+
+    results = []
+    ok_count = failed = 0
+
+    for student_id in student_ids:
+        student_id = cstr(student_id).strip()
+        try:
+            submission_name, review_result = _set_one_students_last_submission_validity(
+                student_id, validity, field_values
+            )
+            ok_count += 1
+            results.append({
+                "student": student_id,
+                "ok": True,
+                "submission": submission_name,
+                "validity_applied": validity,
+                "review_result": review_result,
+                "error": None,
+            })
+            frappe.db.commit()
+        except SharedError as err:
+            failed += 1
+            frappe.db.rollback()
+            results.append({
+                "student": student_id,
+                "ok": False,
+                "submission": None,
+                "validity_applied": None,
+                "review_result": None,
+                "error": err.message,
+            })
+        except Exception as err:
+            failed += 1
+            frappe.db.rollback()
+            frappe.log_error(
+                title="set_last_submission_validity row failed",
+                message=f"student={student_id} validity={validity} error={err}",
+            )
+            results.append({
+                "student": student_id,
+                "ok": False,
+                "submission": None,
+                "validity_applied": None,
+                "review_result": None,
+                "error": str(err),
+            })
+
+    return {
+        "summary": {
+            "total": len(student_ids),
+            "ok": ok_count,
+            "failed": failed,
+        },
+        "results": results,
+    }
+
+
+def _set_one_students_last_submission_validity(student_id, validity, field_values):
+    from shared.submission.review_result import handle_review_result
+
+    if not student_id:
+        frappe.throw("student id is required")
+    if not frappe.db.exists("Student", student_id):
+        frappe.throw(f"No Student found with id '{student_id}'")
+
+    pe_name, last_submission = _find_last_submission_for_student(student_id)
+    if not last_submission:
+        frappe.throw(
+            f"Student '{student_id}' has an active ProgramEnrollment "
+            f"('{pe_name}') but no Submission exists yet to mark "
+            f"{validity}."
+        )
+
+    submission_name = last_submission["name"]
+
+    # Force-write directly -- bypasses Submission's own validation, same
+    # spirit as reset_students's own direct writes elsewhere in this file.
+    # This is deliberately NOT a doc.save(): a test override should not
+    # trigger Submission's own save-time hooks (if any are ever added) the
+    # way a real grading-pipeline write does; only handle_review_result,
+    # called next, performs the real side effects.
+    frappe.db.set_value("Submission", submission_name, field_values, update_modified=True)
+
+    # Reload so handle_review_result sees the just-written fields, not a
+    # stale in-memory copy.
+    submission_doc = frappe.get_doc("Submission", submission_name)
+    review_result = handle_review_result(submission_doc)
+
+    return submission_name, review_result
 
 
 # ---------------------------------------------------------------------------
