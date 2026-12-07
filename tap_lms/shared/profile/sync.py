@@ -100,6 +100,11 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
     surfaces whichever submission's state most recently changed.
     created_at is kept as a tiebreaker for the rare case of two rows with
     an identical modified timestamp.
+
+    "submission_validity" is included in fields so _build_submission_block
+    (called by both get_sync_payload and get_last_submission_payload,
+    since both route through this one function) can pass it through to
+    the wire shape -- see that function's own docstring.
     """
     from datetime import datetime
 
@@ -113,7 +118,8 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
         filters=filters,
         fields=["name", "assignment_id_link", "status", "result_status", "submission_url", "grade",
                 "overall_feedback_translated", "audio_feedback_url",
-                "program_enrollment", "created_at", "modified", "feedback_ready_processed_at"],
+                "program_enrollment", "created_at", "modified", "feedback_ready_processed_at",
+                "submission_validity"],
         order_by="modified desc, created_at desc",
         limit_page_length=1,
     )
@@ -397,6 +403,10 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         # reported, matching how the rest of this API already talks about
         # points (points_total, points_awarded, points_tier).
         #
+        # submission_validity: passed through unchanged from
+        # Submission.submission_validity via _build_submission_block -- see
+        # that function's own docstring.
+        #
         # updated_at here is the submission's OWN modified epoch (set
         # below), not pe's current_epoch -- see that assignment for why.
         own_epoch = int(last_submission.modified.timestamp()) if last_submission.modified else current_epoch
@@ -417,31 +427,21 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     return payload
 
 
-# Change to tap_lms/shared/profile/sync.py::_build_submission_block
-#
-# What changed: this function previously built the last_submission block with
-# no "context" key at all, while tap_app/api/submission.py's
-# _submission_wire_shape (used by list_submissions/get_submission) always
-# includes it. The Worker's own resign.ts carried a doc-comment claiming
-# context was "sent on every submission-shaped response (list/get/sync/
-# last_submission)" -- true for list/get, false for sync/last_submission,
-# since both of those go through this exact function. Fixed by resolving the
-# owning Unit Progress row's unit_type the same way list/get derive context,
-# and adding it to the returned dict as "context".
-#
-# find_unit_progress_row_for_submission is already imported at the top of
-# sync.py; no new import is needed for this specific change (it's used
-# elsewhere in the same file already). row["unit_type"] is "program"|"event"
-# when a row resolves, or this block reports None when it doesn't -- an
-# unresolved context is a real, legitimate value (see resign.ts's updated
-# RawSubmission.context type), not an error.
-
 def _build_submission_block(last_submission: dict, pe) -> dict:
     """Builds the last_submission wire shape. submission_id is recovered via
     resolve_wire_submission_id -- NOT last_submission.name directly. Also
     threads in unit_completed/course_completed/[next_learning_unit_id] via
-    _completion_fields_for_submission, and now "context" (program|event|None),
-    matching tap_app/api/submission.py's list/get shape exactly."""
+    _completion_fields_for_submission, "context" (program|event|None),
+    matching tap_app/api/submission.py's list/get shape exactly, and now
+    "submission_validity" -- the raw value of Submission.submission_validity
+    (e.g. "valid"/"invalid"/"flagged"/whatever the grading pipeline writes
+    there), passed through unchanged so the client can show it directly.
+
+    last_submission may be either a Frappe-style row (attribute access,
+    via frappe.get_all(as_dict=True), which is what _find_last_submission_row
+    actually returns) or a plain dict -- .get("submission_validity") works
+    for both since frappe's _dict supports .get() the same as a plain dict.
+    """
     attempt_number, attempts_remaining = attempt_info_for_submission(last_submission.name)
     points_awarded, gems_awarded = _grading_award_for_submission(last_submission)
     row = find_unit_progress_row_for_submission(last_submission.name)
@@ -450,6 +450,7 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
         "assignment_id_link": last_submission.assignment_id_link,
         "status": last_submission.status,
         "result_status": last_submission.result_status,
+        "submission_validity": last_submission.get("submission_validity"),
         "view_url": last_submission.submission_url,
         "points": last_submission.grade,
         "overall_feedback_translated": last_submission.overall_feedback_translated,
@@ -462,6 +463,7 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
     }
     block.update(_completion_fields_for_submission(last_submission, pe))
     return block
+
 
 def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dict:
     pe = get_active_program_enrollment(student_id)
