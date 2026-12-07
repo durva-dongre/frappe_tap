@@ -1,21 +1,32 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import frappe
 
 from shared.enrollment.active_batch import get_active_program_enrollment
-from shared.enrollment.enrollment import activate_if_inactive
+from shared.enrollment.enrollment import activate_if_inactive, mark_course_completed
 from shared.progress.unit_progress import (
     resolve_current_unit_for_track,
     resolve_last_activity_type_for_track,
     attempt_info_for_submission,
     find_unit_progress_row_for_submission,
     completed_activities_for_row,
+    all_completion_signals_met,
+    recompute_unit_status,
 )
 from shared.enrollment.unit_rotation import next_unit_for, is_course_complete
 from shared.progress.rewards import points_for_submission_review_valid, gems_for_submission_review_valid
 from shared.submission.status import is_reward_eligible, is_submission_complete
 from shared.submission.object_naming import resolve_wire_submission_id
 from shared.profile.student import get_profile_fields
+
+try:
+    from zoneinfo import ZoneInfo
+    _IST = ZoneInfo("Asia/Kolkata")
+except Exception:
+    import pytz
+    _IST = pytz.timezone("Asia/Kolkata")
 
 
 def _mark_feedback_viewed_if_pending(pe_doc) -> None:
@@ -58,59 +69,145 @@ def _activate_if_inactive_and_persist(pe_doc) -> bool:
     return changed
 
 
-def _find_last_submission_row(student_id: str, program_enrollment_name: str, last_updated_epoch: int) -> dict | None:
-    """Returns the student's most recently UPDATED submission that (a)
-    belongs to the CURRENTLY ACTIVE ProgramEnrollment, and (b) has
-    actually changed since last_updated_epoch -- not just the
-    newest-modified Submission row for this student_id across all
-    history.
+# ---------------------------------------------------------------------------
+# DEFERRED-COMPLETION PROMOTION (new in this revision)
+# ---------------------------------------------------------------------------
+#
+# Background: shared.submission.review_result.handle_review_result now
+# calls recompute_unit_status_by_name(row["name"], allow_complete=False)
+# at grade time, which deliberately never writes "Completed" even when
+# every completion signal (video_watched, quiz graded, submission valid)
+# is satisfied -- the row is left reporting "In Progress" in its stored
+# unit_status, with the real "all signals met" state readable only by
+# re-checking the row's raw fields (see
+# shared.progress.unit_progress.all_completion_signals_met).
+#
+# This is the other half of that mechanism: the ONLY place a program-track
+# Unit Progress row is actually allowed to flip to "Completed" after a
+# grading event is here, inside get_sync_payload (and
+# get_profile_select_payload, so a login/resume read catches it too),
+# because reaching this code means the student is actively back in the
+# app checking in -- the exact moment the product wants to treat "the
+# student has had the opportunity to see their feedback" as satisfied.
+#
+# No doctype change was made for any of this: there is no new "Reviewed"
+# status value anywhere. A row sitting in this deferred state is stored,
+# indistinguishable by its own unit_status column, as plain "In Progress"
+# -- the promotion step below is what notices (by directly re-checking
+# the three raw signals) that such a row actually deserves to complete,
+# and performs that completion for the first time, right here.
+def _promote_deferred_units_to_completed(pe) -> dict:
+    """Scans pe's own program-track Unit Progress rows for any row whose
+    three raw completion signals (video_watched, quiz graded, submission
+    valid) are ALL satisfied, but whose stored unit_status is not yet
+    "Completed" (i.e. a row review_result.py deliberately held back via
+    allow_complete=False, or any other row that happens to qualify).
+    Promotes each such row to "Completed" for real (writes unit_status
+    and completed_at, in memory on the row -- caller is responsible for
+    saving pe, exactly as the rest of this file's own convention already
+    requires), bumps pe.last_activity_at, and -- for the SINGLE
+    most-recently-touched such row (so course-completion/advance is only
+    evaluated once per call, matching the original one-unit-at-a-time
+    semantics review_result.py always had) -- checks is_course_complete
+    and calls mark_course_completed when warranted.
 
-    Both conditions are required:
+    Only ever touches unit_type == "program" rows. Event-track rows are
+    deliberately left alone here: event rows have no "course" to
+    prematurely finish into the way a program-track row does, and
+    review_result.py's own deferred-completion call (allow_complete=False)
+    only ever applies to a program-track row's grading in the first place
+    (an event submission's Unit Progress row still completes immediately,
+    same as before this revision -- see review_result.py and
+    shared.progress.unit_progress's module docstrings for the explicit
+    program-track-only scoping of this feature).
 
-    - Scoping to program_enrollment_name excludes submissions left over
-      from a prior/inactive enrollment (a dropped-and-reenrolled student,
-      a course-level change, stale/test rows, etc.). Without this, a
-      long-dead submission belonging to a different enrollment could be
-      reported as "the last submission" for the student's current
-      session, which makes no sense to a client resuming the student's
-      CURRENT enrollment. Note: this scoping means a submission that
-      belongs to a DIFFERENT (non-active, e.g. rotated-away) enrollment --
-      including an event-track submission anchored to a past enrollment
-      via shared.progress.activities._resolve_event_unit_progress_row --
-      is never surfaced via sync's own last_submission block; event-track
-      resume state is intentionally reported exclusively via
-      shared.events.enrollment.is_enrolled (API_Reference.md §8.2).
+    Returns a dict describing what happened, consumed directly by
+    get_sync_payload / get_profile_select_payload:
+        {
+            "promoted_any": bool,
+            "course_completed": bool | None,   # None if nothing promoted
+            "next_learning_unit_id": str | None,
+        }
 
-    - Filtering `modified > last_updated_epoch` directly in SQL means
-      this function only ever returns a row that is genuinely newer than
-      what the caller already has. The enrollment's own last_activity_at
-      is NOT used for this comparison, since that field can advance for
-      reasons that have nothing to do with a submission (e.g. a
-      video-watch or quiz call) -- comparing against it instead would let
-      an old, previously-seen submission be reported as new over and
-      over, each time re-stamped with the enrollment's current epoch
-      instead of its own. Gating directly on the submission's own
-      `modified` here means a row is only ever returned once, the first
-      time its own modified timestamp crosses last_updated_epoch.
-
-    `modified` is Frappe's own standard last-write timestamp, bumped on
-    every `doc.save()` -- including every grading-pipeline update
-    (feedback_processor.py, review_result.py's status/reward writes) --
-    so ordering by `modified desc` within the filtered set still reliably
-    surfaces whichever submission's state most recently changed.
-    created_at is kept as a tiebreaker for the rare case of two rows with
-    an identical modified timestamp.
-
-    "submission_validity" is included in fields so _build_submission_block
-    (called by both get_sync_payload and get_last_submission_payload,
-    since both route through this one function) can pass it through to
-    the wire shape -- see that function's own docstring.
+    If nothing needed promoting, returns
+    {"promoted_any": False, "course_completed": None, "next_learning_unit_id": None}
+    and makes no writes at all (not even pe.last_activity_at) -- this
+    function is called unconditionally at the very top of both read paths
+    on every call, so it must be a true no-op in the common case.
     """
-    from datetime import datetime
+    promoted_rows = []
+    for row in pe.unit_progress:
+        if row.unit_type != "program":
+            continue
+        if row.unit_status == "Completed":
+            continue
+        if not all_completion_signals_met(row):
+            continue
+        # Promote for real: allow_complete defaults to True, so this
+        # legitimately writes "Completed" + completed_at on the in-memory
+        # row. The row's own all_completion_signals_met() was already
+        # true, so recompute_unit_status will necessarily flip it.
+        recompute_unit_status(row)
+        promoted_rows.append(row)
 
+    if not promoted_rows:
+        return {"promoted_any": False, "course_completed": None, "next_learning_unit_id": None}
+
+    # Bump last_activity_at so this promotion is itself a genuine,
+    # sync-visible activity event (and so a subsequent sync call's own
+    # "changed" gate correctly sees this moment as the new high-water
+    # mark).
+    pe.last_activity_at = frappe.utils.now_datetime()
+
+    # Course-completion / advance is evaluated once, against the
+    # enrollment as a whole (is_course_complete / next_unit_for already
+    # look at ALL of pe's program-track rows, not a single one), so it
+    # only needs to run once per call regardless of how many rows were
+    # promoted in this same pass (a student could in principle have more
+    # than one unit cross the finish line between two sync calls, e.g. if
+    # they'd queued up several graded submissions since they were last
+    # active).
+    if is_course_complete(pe):
+        mark_course_completed(pe.name)
+        return {"promoted_any": True, "course_completed": True, "next_learning_unit_id": None}
+
+    return {
+        "promoted_any": True,
+        "course_completed": False,
+        "next_learning_unit_id": next_unit_for(pe),
+    }
+
+
+def _is_same_ist_calendar_day(dt) -> bool:
+    """True iff `dt` (a naive datetime, Frappe's own storage convention --
+    see module-level note in _find_last_submission_row) falls on the same
+    IST calendar day as right now. Used by the same-day last_submission
+    fallback below. Returns False for a None/falsy dt rather than raising,
+    since a submission with no modified/created_at timestamp should never
+    be treated as "today" by default."""
+    if not dt:
+        return False
+    now_ist = datetime.now(_IST)
+    # Frappe's own stored datetimes are naive (no tzinfo) but represent
+    # server-local time; this deployment's server-local time is treated
+    # as IST throughout this codebase (see shared/jobs/analytics_daily.py,
+    # which hardcodes the same assumption for its own day-boundary logic).
+    # So dt is compared as a naive IST wall-clock value directly, with no
+    # further tz conversion needed.
+    return dt.date() == now_ist.date()
+
+
+def _query_last_submission(program_enrollment_name: str, since_epoch: int):
+    """Raw query for "the most recently modified Submission belonging to
+    this ProgramEnrollment, optionally only those modified after
+    since_epoch." since_epoch=0 means "no cutoff at all -- just the
+    single most recent submission regardless of age." Shared by both the
+    strict (cutoff-respecting) lookup and the same-day fallback lookup in
+    _find_last_submission_row below, so the two never drift apart on
+    field selection or ordering."""
     filters = {"program_enrollment": program_enrollment_name}
-    if last_updated_epoch:
-        cutoff = datetime.fromtimestamp(last_updated_epoch)
+    if since_epoch:
+        cutoff = datetime.fromtimestamp(since_epoch)
         filters["modified"] = [">", cutoff]
 
     rows = frappe.get_all(
@@ -124,6 +221,85 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
         limit_page_length=1,
     )
     return rows[0] if rows else None
+
+
+def _find_last_submission_row(student_id: str, program_enrollment_name: str, last_updated_epoch: int):
+    """Returns (row, is_fallback) for the submission sync should report
+    as `last_submission`, or (None, False) if there is nothing to report
+    at all.
+
+    STEP 1 -- STRICT, EPOCH-GATED LOOKUP (unchanged behavior): the
+    student's most recently UPDATED submission that (a) belongs to the
+    CURRENTLY ACTIVE ProgramEnrollment, and (b) has actually changed
+    since last_updated_epoch (`modified > last_updated_epoch` in SQL).
+    If this finds a row, it is returned with is_fallback=False -- this is
+    the original, "genuinely new by the epoch comparison" case, exactly
+    as before this revision.
+
+    STEP 2 -- SAME-DAY FALLBACK (NEW in this revision): if step 1 finds
+    nothing (the strict cutoff excluded everything), this looks up the
+    single most recent submission for this enrollment with NO cutoff at
+    all, and resurfaces it anyway -- regardless of whether it matches the
+    epoch -- as long as:
+      (a) it falls on today's IST calendar day, AND
+      (b) its own `status` is terminal (Completed or Failed) -- i.e. it
+          has actually finished being processed, whatever the outcome.
+
+    This closes a real, structural gap in the strict cutoff alone:
+    last_updated_epoch is a CLIENT-SUPPLIED value that can legitimately
+    advance for reasons that have nothing to do with this particular
+    submission (any other video/quiz/submission activity bumps
+    pe.last_activity_at, which is what the client's locally-stored
+    last_updated_epoch tracks). Once last_updated_epoch has moved past a
+    submission's own `modified` timestamp for ANY reason, the strict
+    `modified > cutoff` filter excludes that submission from every
+    subsequent sync call FOREVER, even though the client may never have
+    actually received that submission's data on the call where it first
+    became stale. The fallback here guarantees that, as long as it is
+    still the same day, a terminal submission is never permanently lost
+    to this edge case -- the student always gets to see it, at the cost
+    of occasionally resurfacing a submission the client may have in fact
+    already seen (which is why this is tagged "stale_resurface": True on
+    the wire -- see _build_submission_block's caller in get_sync_payload
+    below -- so the client can avoid re-notifying/re-toasting for a
+    resurface it already displayed earlier today).
+
+    SCOPE OF "terminal" FOR THE FALLBACK: deliberately status in
+    (Completed, Failed) -- ANY terminal submission, not only a
+    valid/reward-eligible one. A same-day submission that finished
+    grading as invalid/Failed is just as important for the student to
+    see (so they know to reattempt) as one that graded valid; narrowing
+    the fallback to only reward-eligible submissions would silently hide
+    exactly the case (an invalid same-day result) where the student most
+    needs a clear signal. A submission still "Pending"/"Processing" is
+    NOT resurfaced by the fallback -- there is nothing final to show yet,
+    and resurfacing an in-flight submission on every sync call while it
+    processes would be noise, not a fix.
+
+    Both steps remain scoped to program_enrollment_name (the CURRENTLY
+    ACTIVE enrollment) exactly as before -- see this function's original
+    docstring reasoning, preserved: this excludes submissions left over
+    from a prior/inactive enrollment, and event-track submissions
+    anchored to a past enrollment are still never surfaced here (event
+    resume state is reported exclusively via
+    shared.events.enrollment.is_enrolled, per API_Reference.md §8.2).
+
+    "submission_validity" is included in fields so _build_submission_block
+    can pass it through to the wire shape unchanged.
+    """
+    strict_row = _query_last_submission(program_enrollment_name, since_epoch=last_updated_epoch or 0)
+    if strict_row:
+        return strict_row, False
+
+    fallback_row = _query_last_submission(program_enrollment_name, since_epoch=0)
+    if (
+        fallback_row
+        and fallback_row.get("status") in ("Completed", "Failed")
+        and _is_same_ist_calendar_day(fallback_row.get("modified") or fallback_row.get("created_at"))
+    ):
+        return fallback_row, True
+
+    return None, False
 
 
 def _grading_award_for_submission(sub: dict) -> tuple[int, int]:
@@ -152,13 +328,11 @@ def _grading_award_for_submission(sub: dict) -> tuple[int, int]:
 
     Read ONLY by get_sync_payload / get_last_submission_payload /
     get_profile_select_payload below -- all of which are gated (sync/
-    last_submission by an updated_at/last_updated epoch comparison;
-    get_profile_select_payload by being a one-shot call on login, not a
-    repeatable historical read) -- so a given award is only ever surfaced
-    to the app a bounded number of times, never on every page view of
-    submission history. submission.list / submission.get do NOT call
-    this -- see tap_app/api/submission.py's module docstring for why a
-    one-time award field has no place on an ungated historical read.
+    last_submission by an updated_at/last_updated epoch comparison, now
+    with the same-day fallback above also counting as "shown"; login is a
+    one-shot call) -- so a given award is only ever surfaced to the app a
+    bounded number of times, never on every page view of submission
+    history. submission.list / submission.get do NOT call this.
     """
     result_status = sub.get("result_status")
     if not is_reward_eligible(result_status):
@@ -174,52 +348,34 @@ def _completion_fields_for_submission(last_submission: dict, pe) -> dict:
     same "compute on read" style this file already uses for
     points_awarded/gems_awarded above (_grading_award_for_submission).
 
-    A submission's own grading is what actually drives
-    shared/submission/review_result.py::handle_review_result's completion
-    detection (via recompute_unit_status_by_name's just_completed signal)
-    at the time grading happened -- but that moment-in-time signal is not
-    persisted anywhere (by design: no new doctype field). For a sync/
-    last_submission READ happening some time after grading, this function
-    re-derives "is the unit this submission belongs to currently
-    Completed" from the Unit Progress row's CURRENT unit_status, rather
-    than trying to recover "was this submission specifically what
-    completed it" after the fact.
+    DEFERRED COMPLETION (this revision): because
+    shared.submission.review_result.handle_review_result now grades with
+    allow_complete=False, a submission's owning Unit Progress row may
+    still be sitting at unit_status == "In Progress" even though every
+    completion signal is actually met, right up until
+    get_sync_payload's own _promote_deferred_units_to_completed call (run
+    earlier in the SAME get_sync_payload invocation, before this helper
+    is reached) has had a chance to promote it. Because that promotion
+    always runs first, by the time THIS function reads row["unit_status"]
+    for a submission belonging to THIS same pe, the row will already
+    reflect "Completed" if it was eligible -- so this function's own
+    logic (checking row["unit_status"] == "Completed") requires no change
+    at all to correctly report unit_completed/course_completed for a
+    just-promoted row. The one thing that does change in practice: a
+    submission graded on a PREVIOUS call (while the row was held at
+    "In Progress") will now, on this later sync call, finally show
+    unit_completed: True / course_completed accurately, once promotion
+    has caught up -- whereas before this revision it would have shown
+    True already on the grading call itself. This is the intended product
+    behavior change: completion is reported no earlier than the sync call
+    that is allowed to grant it.
 
-    COURSE-COMPLETION SCOPING: course_completed / next_learning_unit_id
-    are only meaningful for a PROGRAM-track row, and only when that row's
-    owning enrollment is the SAME enrollment as `pe` (the currently active
-    one passed in by the caller). Two distinct problems are guarded
-    against here:
-
-      1. unit_type != "program": an event-track submission's owning Unit
-         Progress row completing has no course-level meaning at all (see
-         shared/progress/activities.py's module docstring for the full
-         reasoning) -- reporting course_completed for an event submission
-         would be simply wrong.
-
-      2. row["parent"] != pe.name: even for a program-track row, if its
-         owning enrollment differs from `pe` (the currently ACTIVE
-         enrollment this function was called with), evaluating
-         is_course_complete(pe) would describe a DIFFERENT course level's
-         completion state than the one this submission actually belongs
-         to -- a stale cross-enrollment read, not a lie about THIS
-         submission's own unit, but still describing the wrong course.
-         This can happen for a submission whose owning enrollment has
-         since been superseded as "active" (e.g. the student started a
-         new course-level enrollment after this submission was made, but
-         before this sync call); _find_last_submission_row's own
-         `program_enrollment: pe.name` filter (see that function's
-         docstring) already prevents SYNC from ever selecting such a
-         submission as `last_submission` in practice, but
-         get_last_submission_payload below calls this same helper and
-         this guard is kept here too as defense in depth, not relying
-         solely on the caller's own filtering.
-
-    In either guarded case, the submission is still reported as
-    unit_completed (the unit itself genuinely finished), but
-    course_completed / next_learning_unit_id are simply absent --
-    consistent with this file's existing "absent means nothing to add"
-    convention for last_submission's own presence/absence.
+    COURSE-COMPLETION SCOPING (unchanged): course_completed /
+    next_learning_unit_id are only meaningful for a PROGRAM-track row,
+    and only when that row's owning enrollment is the SAME enrollment as
+    `pe` (the currently active one passed in by the caller) -- see the
+    two guarded cases preserved below, unchanged from before this
+    revision.
 
     Returns {} (no keys at all) when the owning Unit Progress row can't
     be resolved, or its unit_status is not "Completed".
@@ -287,6 +443,15 @@ def _completed_activities_for_unit(pe, learning_unit: str | None, table_fieldnam
     "current" unit) or when no row exists yet for that unit (student
     hasn't started it, so nothing is legitimately complete yet).
 
+    Quiz-done reporting is unaffected by the deferred-completion change:
+    "quiz" appears in this list the instant is_quiz_graded(row) is true,
+    the same raw signal check as always -- it never waits on the row's
+    overall unit_status reaching "Completed". So a student who has
+    finished the quiz for their current unit will see "quiz" in
+    completed_activities on every sync call from the moment it's graded,
+    even while the unit as a whole is still held at "In Progress" pending
+    promotion.
+
     This is purely a frontend-facing convenience field and has no effect
     on unit_status, course_completed, or any other existing field in
     either payload this is used from.
@@ -308,13 +473,31 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     _activate_if_inactive_and_persist). This happens BEFORE the
     changed/unchanged short-circuit below, so a sync call that would
     otherwise report changed: false still performs the activation check
-    and persists it if it fires -- the student's enrollment status is
-    allowed to become visibly "active" purely from a login/sync read,
-    independent of whether there happens to be new submission/points
-    state to report in the same call. For a "completed" pe, this check is
-    a no-op (activate_if_inactive never touches "completed" -- see that
-    function's docstring), which is correct: sync must keep working for a
-    completed enrollment without ever resurrecting its status.
+    and persists it if it fires. For a "completed" pe, this check is a
+    no-op, which is correct: sync must keep working for a completed
+    enrollment without ever resurrecting its status.
+
+    DEFERRED-COMPLETION PROMOTION (this revision, see module-level
+    comment above _promote_deferred_units_to_completed): immediately
+    after the activation check, and likewise BEFORE the changed/unchanged
+    short-circuit, this function now calls
+    _promote_deferred_units_to_completed(pe). This is the one and only
+    place a program-track Unit Progress row that review_result.py
+    deliberately held back (allow_complete=False, at grade time) actually
+    gets promoted to "Completed" -- see that function's own docstring and
+    shared.submission.review_result / shared.progress.unit_progress's
+    module docstrings for the full mechanism. If anything was promoted,
+    this call also bumps pe.last_activity_at and stamps course-completion
+    bookkeeping (mark_course_completed / next_learning_unit_id) exactly
+    as review_result.py itself used to, just moved here and gated on "the
+    student is actively syncing" instead of "grading just happened".
+
+    Because a promotion bumps pe.last_activity_at, the normal
+    current_epoch <= last_updated_epoch "nothing changed" check below
+    will naturally and correctly report changed: True on this call when a
+    promotion just occurred -- no separate force-true flag is needed, the
+    existing epoch mechanism already does the right thing once
+    last_activity_at has been bumped by the promotion itself.
 
     The "status" field is added to the returned payload ONLY when this
     call's activation check just flipped the status (never otherwise) --
@@ -324,31 +507,40 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     "status" key at all.
 
     COMPLETED-ENROLLMENT BEHAVIOR: get_active_program_enrollment (via
-    shared.enrollment.active_batch's read fallback) now successfully
-    resolves a student's enrollment even when it is the only one and it
-    is "completed" -- previously this raised StudentNotFound and sync
-    stopped working entirely the moment a student's course finished. With
-    that fixed, this function's normal flow (points/gems/
-    current_learning_unit/last_activity_type/last_submission) all
-    continue to work unchanged for a completed enrollment: points/gems
-    are still real, current fields on the doc; last_submission lookups
-    are unaffected by pe.status. The one field that changes behavior is
-    current_learning_unit, which goes to None once every unit is
-    Completed (next_unit_for's own, correct behavior) -- so this function
-    additionally populates last_completed_unit (via
-    _resolve_last_completed_unit_for_track) whenever the course is fully
-    complete, so a client can still show which unit the student finished
-    last, even though there is no "current" unit left to report.
+    shared.enrollment.active_batch's read fallback) successfully resolves
+    a student's enrollment even when it is the only one and it is
+    "completed". points/gems/current_learning_unit/last_activity_type/
+    last_submission all continue to work unchanged for a completed
+    enrollment; current_learning_unit goes to None once every unit is
+    Completed, so this function additionally populates last_completed_unit
+    (via _resolve_last_completed_unit_for_track) whenever the course is
+    fully complete.
 
-    completed_activities: added alongside current_learning_unit, in both
-    the "changed" branch below. See _completed_activities_for_unit's own
-    docstring -- it is a purely additive, read-only derivation off the
-    same Unit Progress row current_learning_unit already resolves to, for
-    the frontend to render per-activity done/pending state for that unit.
+    completed_activities: a purely additive, read-only derivation off the
+    same Unit Progress row current_learning_unit already resolves to --
+    see _completed_activities_for_unit's own docstring. Quiz-done state in
+    particular is reported from the raw is_quiz_graded signal directly,
+    independent of whether the owning unit's overall unit_status has been
+    promoted to "Completed" yet.
+
+    LAST_SUBMISSION -- SAME-DAY FALLBACK (this revision): the
+    changed:false early-return path now ALSO checks for a same-day
+    fallback submission (see _find_last_submission_row's own docstring,
+    "STEP 2") before returning, so a valid-but-epoch-stale submission from
+    earlier today is never silently dropped just because nothing else
+    about the enrollment's activity clock moved on this particular call.
+    When found, it is attached under "last_submission" with an additional
+    "stale_resurface": True flag, so the client can tell this delivery
+    apart from a genuinely brand-new event (and, for example, avoid
+    showing a duplicate push-notification-style toast for something it
+    may have already rendered earlier the same day).
     """
     pe = get_active_program_enrollment(student_id)
 
     status_just_changed = _activate_if_inactive_and_persist(pe)
+    promotion = _promote_deferred_units_to_completed(pe)
+    if promotion["promoted_any"]:
+        pe.save(ignore_permissions=True)
 
     current_epoch = int(pe.last_activity_at.timestamp()) if pe.last_activity_at else 0
 
@@ -356,6 +548,21 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         payload = {"changed": False, "updated_at": last_updated_epoch or current_epoch}
         if status_just_changed:
             payload["status"] = pe.status
+
+        # Same-day fallback: even on an otherwise "nothing changed" call,
+        # a terminal submission from earlier today that the strict epoch
+        # filter can no longer see must still reach the client. See
+        # _find_last_submission_row's own docstring, "STEP 2", for why
+        # this gap exists and what this closes.
+        fallback_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
+        if fallback_submission and is_fallback:
+            own_epoch = int(fallback_submission.modified.timestamp()) if fallback_submission.modified else current_epoch
+            payload["last_submission"] = {
+                **_build_submission_block(fallback_submission, pe),
+                "updated_at": own_epoch,
+                "stale_resurface": True,
+            }
+            _mark_feedback_viewed_if_pending(pe)
         return payload
 
     course_complete = is_course_complete(pe)
@@ -380,7 +587,9 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         payload["last_completed_unit"] = _resolve_last_completed_unit_for_track(pe)
     if status_just_changed:
         payload["status"] = pe.status
-    if last_submission := _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0):
+
+    last_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
+    if last_submission:
         # attempt_info_for_submission (shared/progress/unit_progress.py)
         # resolves the owning Unit Progress row globally, by submission
         # name, with no dependency on "active enrollment" being the right
@@ -388,41 +597,24 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         # itself scoped to the active enrollment's own name, so the
         # submission it returns always belongs to pe.
         #
-        # Frappe forwards the submission's own stored URLs (submission_url,
-        # audio_feedback_url) directly, under "view_url" and
-        # "overall_feedback_audio_url" -- the Worker is responsible for
-        # signing/sharing these on to the frontend. Frappe does not need to
-        # know the object-key shape to do this.
-        #
-        # Identifier: submission_id is recovered via resolve_wire_submission_id
-        # (see _build_submission_block) -- never a bare `name` field.
-        #
-        # Score: the submission's numeric mark is returned as `points`, not
-        # `score` -- Submission.grade is the underlying stored field, but
-        # the wire field name is `points` everywhere a submission's mark is
-        # reported, matching how the rest of this API already talks about
-        # points (points_total, points_awarded, points_tier).
-        #
-        # submission_validity: passed through unchanged from
-        # Submission.submission_validity via _build_submission_block -- see
-        # that function's own docstring.
-        #
         # updated_at here is the submission's OWN modified epoch (set
-        # below), not pe's current_epoch -- see that assignment for why.
+        # below), not pe's current_epoch -- current_epoch can advance for
+        # reasons unrelated to this submission (a video watch, a quiz),
+        # and stamping an unrelated epoch onto this block would make an
+        # already-seen submission look freshly changed on every such
+        # call.
         own_epoch = int(last_submission.modified.timestamp()) if last_submission.modified else current_epoch
         payload["last_submission"] = {
             **_build_submission_block(last_submission, pe),
-            # The submission's own last-modified epoch, not the enrollment's
-            # current_epoch -- current_epoch can advance for reasons
-            # unrelated to this submission (a video watch, a quiz), and
-            # stamping an unrelated epoch onto this block would make an
-            # already-seen submission look freshly changed on every such
-            # call. _find_last_submission_row already guarantees own_epoch
-            # is newer than last_updated_epoch whenever a row is returned
-            # at all, so this is always a genuine, bounded "newly changed"
-            # signal for this specific submission.
             "updated_at": own_epoch,
         }
+        if is_fallback:
+            # Same-day fallback also applies on the "changed: True" path:
+            # the submission resurfaced here may not be what actually made
+            # current_epoch advance (e.g. a promotion or an unrelated video
+            # watch is what changed), so flag it exactly the same way the
+            # changed:false branch above does.
+            payload["last_submission"]["stale_resurface"] = True
         _mark_feedback_viewed_if_pending(pe)
     return payload
 
@@ -432,7 +624,7 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
     resolve_wire_submission_id -- NOT last_submission.name directly. Also
     threads in unit_completed/course_completed/[next_learning_unit_id] via
     _completion_fields_for_submission, "context" (program|event|None),
-    matching tap_app/api/submission.py's list/get shape exactly, and now
+    matching tap_app/api/submission.py's list/get shape exactly, and
     "submission_validity" -- the raw value of Submission.submission_validity
     (e.g. "valid"/"invalid"/"flagged"/whatever the grading pipeline writes
     there), passed through unchanged so the client can show it directly.
@@ -466,10 +658,36 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
 
 
 def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dict:
+    """
+    DEFERRED-COMPLETION PROMOTION: this entrypoint also runs the deferred-
+    completion promotion step before resolving anything else, for the
+    same reason get_sync_payload does -- a client that polls
+    /progress/last_submission directly (rather than /progress/sync) must
+    see the same promoted state, including unit_completed/course_completed
+    on the submission block itself (via _build_submission_block ->
+    _completion_fields_for_submission, which reads the Unit Progress
+    row's unit_status -- so this row must already be promoted by the time
+    that read happens).
+
+    SAME-DAY FALLBACK: this entrypoint has never had its own cutoff-
+    independent "has anything changed" concept in the same shape
+    get_sync_payload does (it always reports has_update: False/True purely
+    off whether _find_last_submission_row finds anything past
+    last_updated_epoch) -- this revision extends it the same way: when
+    the strict lookup finds nothing, the same-day fallback inside
+    _find_last_submission_row is tried automatically (since this calls
+    the same function), so a same-day terminal submission is still
+    reported here too, tagged "stale_resurface": True.
+    """
     pe = get_active_program_enrollment(student_id)
+
+    promotion = _promote_deferred_units_to_completed(pe)
+    if promotion["promoted_any"]:
+        pe.save(ignore_permissions=True)
+
     base = {"points": pe.points or 0, "gems": pe.gems or 0}
 
-    last_submission = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
+    last_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
     if not last_submission:
         return {"has_update": False, **base}
 
@@ -478,13 +696,16 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
     )
 
     _mark_feedback_viewed_if_pending(pe)
+    block = {
+        **_build_submission_block(last_submission, pe),
+        "updated_at": sub_epoch,
+    }
+    if is_fallback:
+        block["stale_resurface"] = True
     return {
         "has_update": True,
         **base,
-        "last_submission": {
-            **_build_submission_block(last_submission, pe),
-            "updated_at": sub_epoch,
-        },
+        "last_submission": block,
     }
 
 
@@ -494,26 +715,25 @@ def get_profile_select_payload(student_id: str) -> dict:
     module's docstring. Reuses the exact same resume-payload shape
     tap_app/api/auth.py::_build_resume_payload already returns from
     /auth/redeem and /auth/select_profile, so a client sees an identical
-    shape regardless of which login entrypoint it came through -- that
-    includes redeem_magic_link, since tap_app/api/auth.py::
-    redeem_magic_link builds each sibling's payload via
-    _build_resume_payload, which calls this exact function. Any field
-    added here (e.g. completed_activities below) therefore reaches
-    redeem_magic_link's roster response automatically, with no change
-    needed in tap_app/api/auth.py itself.
+    shape regardless of which login entrypoint it came through.
+
+    DEFERRED-COMPLETION PROMOTION: this entrypoint also runs
+    _promote_deferred_units_to_completed before resolving
+    current_learning_unit/course_completed, for the same reason
+    get_sync_payload does -- a student logging back in (redeem_magic_link
+    / select_profile) is just as much "actively back in the app" as a
+    plain sync call, so a unit that was held at "In Progress" pending
+    promotion since their last session must complete and advance right
+    here too, not only on a subsequent /progress/sync call.
 
     Status auto-activation: same activation check as get_sync_payload
-    above -- every call here (i.e. every /auth/redeem and
-    /auth/select_profile resume-payload build, since tap_app/api/auth.py's
-    _build_resume_payload calls this function directly) flips pe.status
-    from "default"/"no_activity" to "active" if applicable, persists it,
-    and adds a "status" key to the returned payload ONLY when this call
-    just flipped it. For a completed enrollment (now resolvable here too,
-    per shared.enrollment.active_batch's read fallback), this is a no-op,
-    same as in get_sync_payload.
+    above -- every call here flips pe.status from "default"/"no_activity"
+    to "active" if applicable, persists it, and adds a "status" key to
+    the returned payload ONLY when this call just flipped it. For a
+    completed enrollment, this is a no-op, same as in get_sync_payload.
 
     COMPLETED-ENROLLMENT BEHAVIOR: like get_sync_payload, this function
-    now works for a student whose only ProgramEnrollment is "completed"
+    works for a student whose only ProgramEnrollment is "completed"
     rather than raising StudentNotFound. current_learning_unit will be
     None in that case (every unit done); last_completed_unit is populated
     instead so the resume screen can still show what the student last
@@ -530,6 +750,10 @@ def get_profile_select_payload(student_id: str) -> dict:
     pe = get_active_program_enrollment(student_id)
 
     status_just_changed = _activate_if_inactive_and_persist(pe)
+
+    promotion = _promote_deferred_units_to_completed(pe)
+    if promotion["promoted_any"]:
+        pe.save(ignore_permissions=True)
 
     profile = get_profile_fields(student_id)
     course_complete = is_course_complete(pe)

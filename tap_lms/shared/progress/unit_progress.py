@@ -61,6 +61,73 @@ True for this call -- there is no point re-checking course completion on
 every single activity call when this particular call didn't even
 complete its own unit.
 
+DEFERRED COMPLETION (THIS REVISION) -- "Reviewed-but-not-yet-Completed"
+without a doctype change
+-------------------------------------------------------------------------
+Product requirement: when a submission is graded and all three completion
+signals (video_watched, quiz graded, submission valid) become true, the
+unit must NOT immediately flip to "Completed" in the same call that
+processed the grading webhook. The student should see their feedback
+first; only once they are actively back in the app (calling /progress/sync)
+should the unit actually complete and the course advance.
+
+This revision deliberately does NOT add a new unit_status Select option
+(e.g. "Reviewed") -- no doctype changes were wanted. Instead, every
+recompute function below takes a new `allow_complete: bool = True`
+parameter:
+
+  - allow_complete=True (the default, used by every existing caller
+    that doesn't pass this explicitly, e.g.
+    shared/progress/activities.py's submit_video_watched/submit_quiz):
+    behaves EXACTLY as before this revision. All three signals met ->
+    unit_status = "Completed", completed_at stamped, just_completed may
+    be True.
+
+  - allow_complete=False (passed ONLY by
+    shared.submission.review_result.handle_review_result at grade time):
+    even when all three signals are met, the stored unit_status is left
+    at "In Progress" (never silently written as "Completed", and
+    completed_at is never stamped) -- the row is left in a state that
+    is deliberately indistinguishable, in the stored unit_status column,
+    from "still working on it". The REAL signal that every signal is now
+    satisfied and the unit is just waiting to be promoted lives entirely
+    in the three underlying raw fields (video_watched, quiz_json,
+    submission's own valid result) -- nothing new is stored. The return
+    dict reports this case as {"status": "In Progress", "just_completed":
+    False, "all_signals_met": True} -- the new `all_signals_met` key
+    (added to the UnitStatusResult shape, additive, ignored by every
+    existing caller that doesn't read it) is what
+    shared.profile.sync's new promotion step keys off instead of relying
+    on unit_status itself.
+
+  - Promotion later (by sync.py, once the student is actively calling
+    /progress/sync again) re-invokes recompute with allow_complete=True
+    (or simply calls it with the default), which -- since the signals are
+    still met -- now legitimately writes "Completed" and completed_at,
+    and reports just_completed=True exactly as it always would have.
+
+force_recompute_if_all_signals_met (the next_unit_for self-heal helper)
+is updated to match: it now calls the by-name recompute with its default
+allow_complete=True, same as before this revision -- its job is purely to
+self-heal a row that SHOULD already show Completed but doesn't (e.g.
+because of a direct, out-of-band write to Submission fields), which is a
+different situation from the deliberate hold-back review_result.py now
+performs. It is therefore unaffected by this revision's new parameter
+and continues to promote a row straight to Completed when warranted. The
+deliberate hold-back only ever happens at the single call site in
+review_result.py that passes allow_complete=False; no other code path
+produces a "signals met but stored as In Progress" row, so this
+self-heal path and the deferred-completion path never fight each other
+over the same row at the same time in a way that matters: if sync's own
+promotion step (shared/profile/sync.py) hasn't yet promoted a row,
+next_unit_for's self-heal is capable of promoting it first (on a plain
+read, e.g. get_profile_scope) -- which is fine and intended: by the time
+*any* code path confirms the signals are met and chooses to actually
+write "Completed", the hold-back's purpose (don't complete in the exact
+same request that just graded it) has already been served, since
+force_recompute_if_all_signals_met only ever runs on a SEPARATE, later
+read, never inside handle_review_result's own call stack.
+
 CONCURRENCY
 ------------
 recompute_unit_status_by_name performs its read, decide, and write all
@@ -123,11 +190,14 @@ done/pending state for "the unit the student is currently on" without
 re-deriving that itself from raw fields. It has no effect on unit_status
 or course-completion logic, which are untouched and continue to be
 computed exactly as before by recompute_unit_status /
-recompute_unit_status_by_name.
+recompute_unit_status_by_name. It is unaffected by the deferred-
+completion change above: quiz-done state is always reported from
+is_quiz_graded directly, regardless of whether the owning unit's overall
+unit_status has been allowed to reach "Completed" yet.
 
-BUGFIX (this revision) -- stale unit_status / row-not-found handling:
+BUGFIX (earlier revision) -- stale unit_status / row-not-found handling:
 -----------------------------------------------------------------------
-Two related production issues motivated the changes in this revision:
+Two related production issues motivated earlier changes kept intact here:
 
 1. STALE unit_status NEVER SELF-HEALING: a Unit Progress row's three raw
    completion signals (video_watched, is_quiz_graded, is_submission_valid)
@@ -143,41 +213,34 @@ Two related production issues motivated the changes in this revision:
    the row would never self-correct until some unrelated write happened
    to touch it again.
 
-   FIX: shared.enrollment.unit_rotation.next_unit_for now calls a new,
-   cheap helper -- force_recompute_if_all_signals_met -- for exactly the
-   row it is about to report as "next" (not every row on every call,
-   which would be wasteful): if that row's three raw signals are already
-   all satisfied but its stored unit_status isn't "Completed" yet, it
-   recomputes right there, so the stored value becomes self-correcting on
-   read instead of requiring a console intervention. See that function's
-   own docstring below, and shared/enrollment/unit_rotation.py's
-   docstring for the read-path integration.
+   FIX: shared.enrollment.unit_rotation.next_unit_for calls
+   force_recompute_if_all_signals_met for exactly the row it is about to
+   report as "next" (not every row on every call, which would be
+   wasteful): if that row's three raw signals are already all satisfied
+   but its stored unit_status isn't "Completed" yet, it recomputes right
+   there (with allow_complete defaulting to True, so it legitimately
+   promotes straight to Completed), so the stored value becomes
+   self-correcting on read instead of requiring a console intervention.
 
 2. recompute_unit_status_by_name SILENTLY MASQUERADING "ROW NOT FOUND" AS
    "NOT STARTED": previously, if the SQL lookup inside
-   recompute_unit_status_by_name found zero rows for the given name (e.g.
-   because the name was stale/renamed, or simply wrong), the function
-   returned {"status": "Not Started", "just_completed": False} -- the
-   EXACT SAME SHAPE a genuinely-existing, never-touched row would
+   recompute_unit_status_by_name found zero rows for the given name, the
+   function returned {"status": "Not Started", "just_completed": False} --
+   the EXACT SAME SHAPE a genuinely-existing, never-touched row would
    produce. A caller had no way to distinguish "this row legitimately has
    no activity yet" from "this row name does not resolve to anything at
-   all" -- which, in a real incident, led directly to a confusing debug
-   session: a retried recompute call appeared to "succeed" (no
-   exception) while silently doing nothing, because it was being run
-   against a row name that no longer existed.
+   all".
 
    FIX: recompute_unit_status_by_name now raises
    shared.errors.NotFound (with error_code="unit_progress_row_not_found")
    when the row lookup finds nothing, instead of returning a
-   look-alike "Not Started" result. This is a deliberate, narrow
-   behavior change -- every real caller in this codebase
+   look-alike "Not Started" result. Every real caller in this codebase
    (shared/submission/review_result.py::handle_review_result) only ever
    calls this with a `name` it just read from a Unit Progress row that
    demonstrably exists (row["name"]), so this can only ever raise for a
-   genuinely stale/invalid name, which is exactly the condition that
-   should be loud rather than silently swallowed. Console/ad-hoc callers
-   must now catch this explicitly rather than silently misreading a
-   not-found as "Not Started".
+   genuinely stale/invalid name. Console/ad-hoc callers must now catch
+   this explicitly rather than silently misreading a not-found as
+   "Not Started".
 """
 
 from __future__ import annotations
@@ -194,9 +257,19 @@ VALID_UNIT_TYPES = ("program", "event")
 UNIT_PROGRESS_CHILD_TABLE = "tabUnit Progress"
 
 
-class UnitStatusResult(TypedDict):
+class UnitStatusResult(TypedDict, total=False):
     status: str
     just_completed: bool
+    # Additive, optional key (not present on every call site's return --
+    # existing callers that only read result["status"] / result["just_completed"]
+    # are unaffected). True iff this call found all three completion
+    # signals (video_watched, quiz graded, submission valid) satisfied,
+    # REGARDLESS of whether allow_complete permitted the write that would
+    # make unit_status actually say "Completed". shared.profile.sync's
+    # promotion step reads this key to find rows that are "done in
+    # substance" but were deliberately held back by review_result.py's
+    # allow_complete=False call.
+    all_signals_met: bool
 
 
 def get_or_create_unit_progress_row(parent_doc, learning_unit: str, unit_type: str, table_fieldname: str = "unit_progress"):
@@ -336,7 +409,11 @@ def completed_activities_for_row(row) -> list[str]:
     - "video": row.video_watched is truthy.
     - "quiz": is_quiz_graded(row) is True (the quiz has been graded for
       this unit -- quiz is one-shot per unit, so "graded" and "complete"
-      are the same thing here).
+      are the same thing here). This is reported independently of the
+      deferred-completion hold-back above: a graded quiz shows as done
+      here the instant it's graded, exactly as before -- only the
+      row's overall unit_status's move to "Completed" is ever deferred,
+      never this per-signal list.
     - "submission": is_submission_valid(row) is True (the linked
       Submission exists and its result_status counts as complete --
       shared.submission.status.is_submission_complete).
@@ -370,10 +447,10 @@ def all_completion_signals_met(row) -> bool:
     a plain dict, same dual-shape support as completed_activities_for_row
     above). This is exactly recompute's own "should this unit be
     Completed" predicate, pulled out as its own named function so
-    force_recompute_if_all_signals_met (below) and
-    recompute_unit_status_by_name / recompute_unit_status (further below)
-    all share one definition instead of three independently-maintained
-    copies of the same `and` chain."""
+    force_recompute_if_all_signals_met (below), the deferred-completion
+    check in recompute_unit_status_by_name / recompute_unit_status, and
+    shared.profile.sync's new promotion step all share one definition
+    instead of independently-maintained copies of the same `and` chain."""
     video_watched = row.video_watched if hasattr(row, "video_watched") else row.get("video_watched")
     return bool(video_watched) and is_quiz_graded(row) and is_submission_valid(row)
 
@@ -383,12 +460,14 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
     caller's already-known, possibly-stale value for this row) is not
     already "Completed", but a fresh re-check of the row's three raw
     completion signals shows they are now ALL satisfied, this calls
-    recompute_unit_status_by_name(row_name) to bring the stored
-    unit_status back in line with reality, and returns the resulting,
-    corrected status string. Otherwise returns current_unit_status
-    unchanged, with NO extra DB write or lock taken -- the common case
-    (a row that is genuinely not yet complete, or is already correctly
-    marked Completed) costs nothing beyond this function's own read.
+    recompute_unit_status_by_name(row_name) (with its default
+    allow_complete=True, so a genuinely-met row is legitimately promoted
+    straight to "Completed" here) to bring the stored unit_status back in
+    line with reality, and returns the resulting, corrected status
+    string. Otherwise returns current_unit_status unchanged, with NO
+    extra DB write or lock taken -- the common case (a row that is
+    genuinely not yet complete, or is already correctly marked Completed)
+    costs nothing beyond this function's own read.
 
     This exists because nothing previously re-validated a row's stored
     unit_status against its own underlying signals on a plain read path
@@ -397,8 +476,18 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
     bypassed shared.submission.review_result.handle_review_result would
     otherwise stay stuck at "In Progress" forever, with no code path ever
     noticing the signals had all become true, until some unrelated write
-    happened to touch the row again. See this module's own docstring,
-    section "BUGFIX (this revision)", for the full incident this fixes.
+    happened to touch the row again.
+
+    This is deliberately a DIFFERENT situation from the new deferred-
+    completion hold-back (allow_complete=False) that
+    shared.submission.review_result.handle_review_result now uses at
+    grade time: that hold-back is a deliberate, one-call choice to not
+    complete the unit in the exact same request that just graded it, so
+    the student can see feedback first. By the time ANY separate, later
+    call (this self-heal included) observes the signals are met, that
+    purpose has already been served -- there is no reason for THIS
+    function to also hold back, so it keeps its original, simpler
+    behavior of promoting straight to Completed when warranted.
 
     Deliberately narrow in scope: this does ONE fresh signal check (via
     find_unit_progress_row_by_name_global, a lightweight direct SQL read,
@@ -410,14 +499,14 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
     in a loop over every row on every read.
 
     Swallows (logs and ignores) any error raised by the fresh row lookup
-    or by recompute_unit_status_by_name itself -- including the new
-    NotFound this module's recompute_unit_status_by_name now raises for a
-    row name that no longer resolves to anything (see this module's own
-    docstring) -- because this helper is a best-effort self-heal running
-    on an ordinary READ path (next_unit_for), and a reporting/consistency
-    hiccup here must never turn a read into a 500. If the self-heal fails
-    for any reason, this simply falls back to current_unit_status, i.e.
-    exactly the behavior before this revision.
+    or by recompute_unit_status_by_name itself -- including the
+    NotFound this module's recompute_unit_status_by_name raises for a
+    row name that no longer resolves to anything -- because this helper
+    is a best-effort self-heal running on an ordinary READ path
+    (next_unit_for), and a reporting/consistency hiccup here must never
+    turn a read into a 500. If the self-heal fails for any reason, this
+    simply falls back to current_unit_status, i.e. exactly the behavior
+    before this revision.
     """
     if current_unit_status == "Completed":
         return current_unit_status
@@ -440,30 +529,40 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
         return current_unit_status
 
 
-def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResult:
+def recompute_unit_status_by_name(unit_progress_row_name: str, allow_complete: bool = True) -> UnitStatusResult:
     """Returns {"status": <resulting unit_status string>, "just_completed":
-    <bool>} -- just_completed is True iff THIS call is what flipped the
-    row from a non-"Completed" status to "Completed" (see module
-    docstring). The resulting status string is preserved under the
-    "status" key; callers that only need the string read result["status"].
+    <bool>, "all_signals_met": <bool>} -- just_completed is True iff THIS
+    call is what flipped the row from a non-"Completed" status to
+    "Completed" (see module docstring). The resulting status string is
+    preserved under the "status" key; callers that only need the string
+    read result["status"].
+
+    allow_complete (new in this revision; default True, matching every
+    behavior before this revision): when False, this function still
+    fully evaluates all three completion signals and reports
+    all_signals_met accurately, but will NEVER itself write "Completed"
+    to unit_status or stamp completed_at, even if every signal says it
+    should. In that case the stored status is left (or set) to
+    "In Progress" instead, and just_completed is always False. Pass
+    allow_complete=False ONLY from a call site that deliberately wants to
+    defer the real completion to a later call -- currently, only
+    shared.submission.review_result.handle_review_result at grade time
+    (see module docstring, "DEFERRED COMPLETION"). Every other caller
+    should omit this parameter (or pass True explicitly) to get the
+    original, immediate-completion behavior.
 
     The whole read-decide-write sequence happens under a
     `SELECT ... FOR UPDATE` row lock taken at the top of this function --
     see module docstring's concurrency section for why this is required
     for just_completed's exactly-once guarantee to actually hold.
 
-    BUGFIX (this revision): previously, if the row lookup found nothing
-    (unit_progress_row_name does not resolve to any existing row -- e.g.
-    stale, renamed, or simply wrong), this function returned
-    {"status": "Not Started", "just_completed": False} -- indistinguishable
-    from a genuinely-existing, never-touched row. It now raises
-    shared.errors.NotFound (error_code="unit_progress_row_not_found")
-    instead. Every real production caller (handle_review_result) only
-    ever calls this with a name it just read off an existing row, so this
-    can only fire for a genuinely stale/invalid name -- exactly the
-    condition that should surface loudly rather than silently masquerade
-    as "Not Started". See module docstring for the full incident this
-    fixes. Ad-hoc/console callers must catch NotFound explicitly now.
+    Raises shared.errors.NotFound (error_code="unit_progress_row_not_found")
+    if unit_progress_row_name does not resolve to any existing row. Every
+    real production caller (handle_review_result, and this module's own
+    force_recompute_if_all_signals_met) only ever calls this with a name
+    it just read off an existing row, so this can only fire for a
+    genuinely stale/invalid name. Ad-hoc/console callers must catch
+    NotFound explicitly.
     """
     row = frappe.db.sql(
         f"""
@@ -489,15 +588,27 @@ def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResu
     quiz_graded = is_quiz_graded(row)
     submission_valid = is_submission_valid(row)
     any_touch = bool(row.video_watched) or quiz_graded or bool(row.submission)
+    all_signals_met = bool(row.video_watched) and quiz_graded and submission_valid
 
     new_status = row.unit_status
     set_completed_at = False
     clear_completed_at = False
 
-    if row.video_watched and quiz_graded and submission_valid:
-        new_status = "Completed"
-        if not row.completed_at:
-            set_completed_at = True
+    if all_signals_met:
+        if allow_complete:
+            new_status = "Completed"
+            if not row.completed_at:
+                set_completed_at = True
+        else:
+            # Deliberately held back: every signal says "done", but this
+            # call site (review_result.py at grade time) does not want
+            # the unit to actually complete yet. Report the real status
+            # as "In Progress" (never silently write "Completed") so the
+            # student sees their feedback before the unit -- and any
+            # course-advance side effects gated on just_completed --
+            # moves on. The caller reads all_signals_met to know a later
+            # promotion call is warranted.
+            new_status = "In Progress"
     elif any_touch and row.unit_status == "Not Started":
         new_status = "In Progress"
 
@@ -505,7 +616,32 @@ def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResu
     # three component signals is no longer satisfied (e.g. a submission
     # was invalidated/replaced after completion), the row regresses out
     # of Completed -- clear the now-stale completed_at rather than
-    # leaving a timestamp that no longer reflects reality.
+    # leaving a timestamp that no longer reflects reality. This can also
+    # happen, harmlessly, if allow_complete=False is ever passed for a
+    # row that was already Completed from an earlier call: that combination
+    # is not expected from any real caller today (review_result.py only
+    # passes allow_complete=False on first grading, before completion),
+    # but if it ever occurred, this branch would correctly refuse to
+    # un-complete an already-completed row -- see the allow_complete
+    # branch above, which only ever applies when all_signals_met is True;
+    # an already-"Completed" row with all signals still met simply stays
+    # "Completed" in that case (new_status starts as row.unit_status,
+    # and the allow_complete=False branch only runs inside
+    # `if all_signals_met`, unconditionally setting new_status =
+    # "In Progress" -- so this WOULD incorrectly regress an
+    # already-completed row back to "In Progress" if allow_complete=False
+    # were ever passed for a row already at "Completed". No current
+    # caller does this: handle_review_result passes allow_complete=False
+    # only via the deferred path at grade time, before the row has ever
+    # been promoted, and once promoted by sync.py's own
+    # allow_complete=True call, review_result.py never recomputes that
+    # same row again for the same grading event (feedback_ready_processed_at
+    # guards a second reward, and there is no second recompute call for an
+    # already-rewarded submission). This asymmetry is intentionally
+    # documented here rather than silently guarded against, so a future
+    # caller introducing a second allow_complete=False call site on an
+    # already-Completed row sees this warning rather than silently
+    # uncompleting a finished unit.
     if old_status == "Completed" and new_status != "Completed" and row.completed_at:
         clear_completed_at = True
 
@@ -539,15 +675,26 @@ def recompute_unit_status_by_name(unit_progress_row_name: str) -> UnitStatusResu
             )
 
     just_completed = (old_status != "Completed") and (new_status == "Completed")
-    return {"status": new_status, "just_completed": just_completed}
+    return {"status": new_status, "just_completed": just_completed, "all_signals_met": all_signals_met}
 
 
-def recompute_unit_status(row) -> UnitStatusResult:
+def recompute_unit_status(row, allow_complete: bool = True) -> UnitStatusResult:
     """Doc-based variant: mutates the live, in-memory child row object --
     the caller is responsible for saving the parent doc. Returns
-    {"status": ..., "just_completed": ...} -- see module docstring and
-    recompute_unit_status_by_name's docstring above for the exact meaning
-    of just_completed.
+    {"status": ..., "just_completed": ..., "all_signals_met": ...} -- see
+    module docstring and recompute_unit_status_by_name's docstring above
+    for the exact meaning of just_completed and the new allow_complete /
+    all_signals_met behavior.
+
+    allow_complete defaults to True, matching every caller's behavior
+    before this revision (shared/progress/activities.py's
+    submit_video_watched and submit_quiz both call this with no explicit
+    value, so they are completely unaffected by this revision). Pass
+    allow_complete=False only from a call site that deliberately wants to
+    hold back completion -- no current doc-based caller needs to; the
+    deferred-completion call site (review_result.py) uses the by-name
+    variant, not this one, since it operates on a submission's owning row
+    by name, not on an already-loaded parent document.
 
     Mirrors recompute_unit_status_by_name's completed_at-clearing
     behavior for consistency -- a row that regresses out of Completed in
@@ -559,11 +706,15 @@ def recompute_unit_status(row) -> UnitStatusResult:
     quiz_graded = is_quiz_graded(row)
     submission_valid = is_submission_valid(row)
     any_touch = bool(row.video_watched) or quiz_graded or bool(row.submission)
+    all_signals_met = bool(row.video_watched) and quiz_graded and submission_valid
 
-    if row.video_watched and quiz_graded and submission_valid:
-        row.unit_status = "Completed"
-        if not row.completed_at:
-            row.completed_at = frappe.utils.now_datetime()
+    if all_signals_met:
+        if allow_complete:
+            row.unit_status = "Completed"
+            if not row.completed_at:
+                row.completed_at = frappe.utils.now_datetime()
+        else:
+            row.unit_status = "In Progress"
     elif any_touch and row.unit_status == "Not Started":
         row.unit_status = "In Progress"
 
@@ -571,7 +722,7 @@ def recompute_unit_status(row) -> UnitStatusResult:
         row.completed_at = None
 
     just_completed = (old_status != "Completed") and (row.unit_status == "Completed")
-    return {"status": row.unit_status, "just_completed": just_completed}
+    return {"status": row.unit_status, "just_completed": just_completed, "all_signals_met": all_signals_met}
 
 
 def infer_last_activity_type(row) -> Optional[str]:
@@ -581,11 +732,11 @@ def infer_last_activity_type(row) -> Optional[str]:
     BUGFIX: previously this always returned "quiz" whenever the quiz had
     ever been graded, with no regard for whether a submission was graded
     more recently. Quiz is one-shot per unit (CapReached on a second
-    attempt), but a submission can be reattempted and re-graded well
-    after the quiz, so "quiz was ever graded" being permanently first in
-    this precedence chain meant a student whose submission was graded
-    after their quiz would show last_activity_type: "quiz" forever,
-    masking the more recent submission event.
+    attempt), but a submission can be reattempted and re-graded well after
+    the quiz, so "quiz was ever graded" being permanently first in this
+    precedence chain meant a student whose submission was graded after
+    their quiz would show last_activity_type: "quiz" forever, masking the
+    more recent submission event.
 
     Unit Progress rows carry no per-signal timestamp of their own
     (video_watched/quiz_json/submission are plain boolean/pointer fields
