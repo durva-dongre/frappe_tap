@@ -15,28 +15,7 @@ GLIFIC_FEEDBACK_FLOW_ID = "34108"
 DEMO_GLIFIC_COMMENT_SOURCE = "demo_submission"
 DEMO_GLIFIC_COMMENT_TYPE = "feedback_glific_contact"
 TAPAPP_SOURCE = "tapapp"
-
-# Substrings that reliably identify "the DB connection/cursor itself is
-# dead" as opposed to an ordinary application-level error. Centralized here
-# so every place that needs to tell the two apart (the pre-flight probe,
-# the mid-message guards, the top-level handler, and the log_error fallback)
-# uses the exact same test.
-_DEAD_CONNECTION_MARKERS = (
-    "cursor already closed",
-    "connection already closed",
-    "server closed the connection",
-    "could not receive data from server",
-    "could not send data to server",
-    "ssl connection has been closed unexpectedly",
-    "terminating connection",
-    "connection not open",
-    "interfaceerror",
-)
-
-
-def _is_dead_connection_error(exc: Exception) -> bool:
-    text = f"{type(exc).__name__}: {exc}".lower()
-    return any(marker in text for marker in _DEAD_CONNECTION_MARKERS)
+TAPAPP_FEEDBACK_QUEUE = "dev_feedback_q"
 
 
 class FeedbackConsumer:
@@ -174,197 +153,6 @@ class FeedbackConsumer:
         self.connection = pika.BlockingConnection(parameters)
         self.channel = self.connection.channel()
 
-    # ------------------------------------------------------------------
-    # DB CONNECTION HEALTH (fix for "cursor already closed")
-    # ------------------------------------------------------------------
-    #
-    # This consumer is a long-running, standalone process (see the
-    # "stale module cache" handling further down in process_message's
-    # except block -- that comment documents an earlier incident caused
-    # by exactly this process's long-lived nature). Unlike a normal
-    # Frappe web request, nothing automatically tears down and rebuilds
-    # frappe.db's underlying psycopg2 connection between messages here --
-    # frappe.db.rollback() unwinds the current transaction but does NOT
-    # guarantee the underlying connection/cursor is left in a reusable
-    # state if the connection itself was dropped or aborted (idle-in-
-    # transaction timeout from Postgres, a network blip, or a prior
-    # unhandled error that left the connection in
-    # "current transaction is aborted" state). The next frappe.db.sql()
-    # call on such a connection raises psycopg2.InterfaceError:
-    # "cursor already closed" -- which is NOT the same as the original
-    # error and completely obscures it, and which frappe.db.rollback()
-    # alone cannot fix once the connection itself is bad.
-    #
-    # _ensure_db_connection() is called at the TOP of process_message,
-    # before anything else touches the database for this message. It
-    # does one cheap liveness probe (SELECT 1) against the current
-    # connection; if that raises ANYTHING, it assumes the connection is
-    # unusable and forces a full reconnect via _reconnect_db() before
-    # continuing. This makes each message start from a known-good
-    # connection regardless of what happened to the previous message's
-    # connection, so a transient "cursor already closed" from one
-    # message's own error handling can never cascade into every
-    # subsequent message failing the same way.
-    #
-    # KNOWN GAP THIS DOES NOT CLOSE: the probe can pass and the
-    # connection can still die a moment later, mid-message (observed in
-    # practice: SELECT 1 succeeds, then frappe.db.begin() itself raises
-    # "SSL connection has been closed unexpectedly"). That race is
-    # handled separately, inline, around frappe.db.begin() itself (see
-    # process_message below) with a bounded retry, rather than here --
-    # a pre-flight probe can never fully close a race against a
-    # connection dying in the next instant, so the retry has to live at
-    # the point of actual use.
-    def _ensure_db_connection(self) -> None:
-        try:
-            frappe.db.sql("SELECT 1")
-            return
-        except Exception:
-            frappe.logger().warning(
-                "feedback_consumer: DB connection appears unusable "
-                "(liveness probe failed) -- reconnecting before "
-                "processing this message.",
-                exc_info=True,
-            )
-
-        self._reconnect_db()
-
-    def _reconnect_db(self) -> None:
-        """Forces a fresh frappe.db connection. Tries frappe.connect()
-        first (cheaper, keeps the rest of the frappe.local context intact,
-        e.g. site config already loaded); falls back to a full
-        frappe.destroy()+frappe.init()+frappe.connect() cycle if that
-        itself fails, since a connection that is bad enough to need this
-        at all may not recover from a simple connect() retry.
-
-        Raises on total failure (both paths exhausted) -- callers are
-        responsible for deciding what to do when even this can't recover
-        (process_message's own top-level handling requeues the message
-        in that case rather than crash the whole consumer).
-        """
-        site = getattr(frappe.local, "site", None)
-
-        try:
-            if getattr(frappe.local, "db", None):
-                try:
-                    frappe.local.db.close()
-                except Exception:
-                    pass
-            if site:
-                frappe.connect(site=site)
-            else:
-                frappe.db.connect()
-            frappe.db.sql("SELECT 1")
-            frappe.logger().info("feedback_consumer: DB connection re-established (connect()).")
-            return
-        except Exception:
-            frappe.logger().warning(
-                "feedback_consumer: simple reconnect failed, falling back "
-                "to full frappe re-init.",
-                exc_info=True,
-            )
-
-        try:
-            frappe.destroy()
-        except Exception:
-            pass
-
-        if site:
-            frappe.init(site=site)
-        frappe.connect()
-        frappe.db.sql("SELECT 1")
-        frappe.logger().info("feedback_consumer: DB connection re-established (full re-init).")
-
-    def _begin_with_retry(self, attempts: int = 2) -> None:
-        """frappe.db.begin() can itself be the statement that discovers a
-        connection has died (observed: SELECT 1 in _ensure_db_connection
-        succeeds, then begin() immediately after raises "SSL connection
-        has been closed unexpectedly" -- the connection died in the gap
-        between the two calls). A pre-flight probe can never fully close
-        that race, so instead of only probing-then-trusting, begin()
-        itself gets a small bounded retry: on a dead-connection error,
-        force a reconnect and try begin() again, up to `attempts` times,
-        before giving up and letting the exception propagate to
-        process_message's normal error handling (log + republish).
-        """
-        last_exc = None
-        for attempt in range(1, attempts + 1):
-            try:
-                frappe.db.begin()
-                return
-            except Exception as exc:
-                last_exc = exc
-                if not _is_dead_connection_error(exc) or attempt == attempts:
-                    raise
-                frappe.logger().warning(
-                    f"feedback_consumer: frappe.db.begin() hit a dead "
-                    f"connection on attempt {attempt}/{attempts} -- "
-                    f"reconnecting and retrying.",
-                    exc_info=True,
-                )
-                try:
-                    self._reconnect_db()
-                except Exception:
-                    frappe.logger().error(
-                        "feedback_consumer: reconnect after a failed "
-                        "begin() also failed.",
-                        exc_info=True,
-                    )
-                    raise
-        if last_exc:
-            raise last_exc
-
-    def _safe_log_error(self, message: str, title: str) -> None:
-        """Wraps frappe.log_error with its own independent dead-connection
-        recovery, and never lets a failure here mask the error it was
-        trying to record.
-
-        This consumer runs as a standalone background script
-        (bench ... execute), not inside a normal web request, so
-        frappe.local.request/frappe.session may be partially or fully
-        absent. frappe.log_error's own internals can touch that context
-        (e.g. to attribute the log to a user); if the connection used to
-        resolve or write any of that is the same bad connection that
-        caused the original error, log_error can itself raise, which is
-        exactly why Error Log has previously shown ZERO entries for this
-        failure mode despite real failures happening (see the CR-026
-        note elsewhere in this file, which first identified that gap for
-        the stale-module-cache incident -- the same blind spot applies
-        here).
-
-        On any failure here, this makes one bounded attempt to reconnect
-        and log again; if that also fails, it gives up quietly so the
-        caller's own retry/republish logic (which does not depend on
-        this logging succeeding) still runs.
-        """
-        try:
-            frappe.log_error(message=message, title=title)
-            frappe.db.commit()
-            return
-        except Exception as log_exc:
-            frappe.logger().warning(
-                f"feedback_consumer: frappe.log_error failed "
-                f"({type(log_exc).__name__}: {log_exc}) -- attempting one "
-                f"reconnect-and-retry before giving up on this log entry.",
-                exc_info=True,
-            )
-
-        try:
-            self._reconnect_db()
-            frappe.log_error(message=message, title=title)
-            frappe.db.commit()
-        except Exception:
-            frappe.logger().error(
-                "feedback_consumer: could not write to Error Log even "
-                "after a reconnect; the original error is still recorded "
-                "in this process's own log file.",
-                exc_info=True,
-            )
-            try:
-                frappe.db.rollback()
-            except Exception:
-                pass
-
     def start_consuming(self):
         """Start consuming messages from the queue"""
         try:
@@ -396,53 +184,32 @@ class FeedbackConsumer:
         message_data = None
         submission_id = None
 
-        # Defensive, cheap liveness check BEFORE this message does any DB
-        # work at all. See _ensure_db_connection's own docstring: this is
-        # what prevents a bad/aborted connection left over from a prior
-        # message's error from surfacing as "cursor already closed" on
-        # this, unrelated message.
-        try:
-            self._ensure_db_connection()
-        except Exception:
-            # If even the forced reconnect fails, there is nothing useful
-            # this message can do -- requeue it (do NOT ack) and let the
-            # next delivery attempt retry once the DB is reachable again,
-            # rather than silently dropping it or crash-looping the whole
-            # consumer.
-            frappe.logger().error(
-                "feedback_consumer: could not establish a working DB "
-                "connection; requeueing message without processing.",
-                exc_info=True,
-            )
-            try:
-                ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-            except Exception:
-                pass
-            return
-
         try:
             try:
                 payload = json.loads(body)
             except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
                 payload = None
 
-            is_tapapp = isinstance(payload, dict) and payload.get("source") == TAPAPP_SOURCE
+            if isinstance(payload, dict) and payload.get("source") == TAPAPP_SOURCE:
+                ch.queue_declare(queue=TAPAPP_FEEDBACK_QUEUE, durable=True)
+                ch.basic_publish(
+                    exchange="",
+                    routing_key=TAPAPP_FEEDBACK_QUEUE,
+                    body=body,
+                    properties=pika.BasicProperties(
+                        delivery_mode=2,
+                        content_type="application/json",
+                    ),
+                )
+                ch.basic_ack(delivery_tag=method.delivery_tag)
+                frappe.logger().info(
+                    f"Forwarded {TAPAPP_SOURCE} feedback payload to "
+                    f"{TAPAPP_FEEDBACK_QUEUE} and acknowledged the original message"
+                )
+                return
 
-            # NOTE: tapapp messages are NO LONGER forwarded to dev_feedback_q.
-            # They now go through the exact same parse/update pipeline as every
-            # other source below, so that update_submission actually runs and
-            # handle_review_result (points/gems/PE last_activity_at/gallery
-            # promotion) fires for tapapp submissions too. Everything else in
-            # this method is unchanged from before.
-
-            # Start new database transaction. Uses _begin_with_retry rather
-            # than a bare frappe.db.begin() -- see that method's own
-            # docstring: the pre-flight probe above can pass and the
-            # connection can still die in the brief window before this
-            # exact call, which is the race actually observed in
-            # production (SELECT 1 OK, then begin() raising "SSL
-            # connection has been closed unexpectedly").
-            self._begin_with_retry()
+            # Start new database transaction
+            frappe.db.begin()
 
             # Parse and validate message
             try:
@@ -452,6 +219,7 @@ class FeedbackConsumer:
                 frappe.db.rollback()
                 ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
                 return
+            
 
             print(f"Received feedback for submission: {submission_id}")
             frappe.logger().info(f"Processing feedback for submission: {submission_id}")
@@ -489,65 +257,6 @@ class FeedbackConsumer:
             # previous committed Submission.status (usually "Processing").
             self.processor.update_submission(message_data)
             frappe.db.commit()
-
-            if is_tapapp:
-                # TapApp path: no SP hook, no Glific flow. Instead, run the
-                # reward/gallery/PE-sync path so a successful ("Success -
-                # Original") result awards points/gems, bumps the owning
-                # ProgramEnrollment's last_activity_at (so /progress/sync
-                # picks up the change), and promotes to the gallery when
-                # eligible. handle_review_result's own feedback_ready_processed_at
-                # guard makes this call safe even if something else also
-                # reaches it for this submission.
-                #
-                # FIX (cursor already closed): a fresh transaction is
-                # explicitly started here via _begin_with_retry before
-                # calling handle_review_result, for the same race-window
-                # reason as the top-level begin() above.
-                try:
-                    from tap_lms.shared.submission.review_result import handle_review_result
-
-                    self._begin_with_retry()
-                    sub_doc = frappe.get_doc("Submission", submission_id)
-                    handle_review_result(sub_doc)
-                    frappe.db.commit()
-                    frappe.logger().info(
-                        f"TapApp review result handled: submission_id={submission_id}"
-                    )
-                except Exception:
-                    try:
-                        frappe.db.rollback()
-                    except Exception:
-                        # The rollback itself failing means the connection
-                        # is genuinely gone (this is the "cursor already
-                        # closed" case) -- force a full reconnect so the
-                        # error-handling code further down (log_error,
-                        # mark_submission_failed, republish bookkeeping)
-                        # has a working connection to use, instead of
-                        # itself raising the same InterfaceError and
-                        # masking the real failure.
-                        frappe.logger().warning(
-                            "feedback_consumer: rollback failed after "
-                            "handle_review_result error -- forcing DB "
-                            "reconnect before continuing error handling.",
-                            exc_info=True,
-                        )
-                        try:
-                            self._reconnect_db()
-                        except Exception:
-                            pass
-                    frappe.logger().error(
-                        f"TapApp handle_review_result failed for submission "
-                        f"{submission_id}: {frappe.get_traceback()}"
-                    )
-                    raise
-
-                ch.basic_ack(delivery_tag=method.delivery_tag)
-                frappe.logger().info(
-                    f"Successfully processed tapapp feedback for submission: {submission_id}"
-                )
-                print(f"Successfully processed tapapp feedback for submission: {submission_id}")
-                return
 
             if not self._is_feedback_requested(submission_id):
                 time.sleep(5)
@@ -604,33 +313,8 @@ class FeedbackConsumer:
             print(f"Successfully processed feedback for submission: {submission_id}")
 
         except Exception as e:
-            # Rollback database transaction. If the connection itself is
-            # the problem (the "cursor already closed" case), rollback()
-            # can itself raise -- guard it and force a reconnect so
-            # everything below (log_error, republish bookkeeping,
-            # mark_submission_failed) runs against a working connection
-            # instead of compounding the same error.
-            try:
-                frappe.db.rollback()
-            except Exception:
-                frappe.logger().warning(
-                    "feedback_consumer: rollback() itself failed in the "
-                    "top-level error handler -- forcing DB reconnect.",
-                    exc_info=True,
-                )
-                try:
-                    self._reconnect_db()
-                except Exception:
-                    frappe.logger().error(
-                        "feedback_consumer: forced reconnect also failed; "
-                        "requeueing message without further processing.",
-                        exc_info=True,
-                    )
-                    try:
-                        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-                    except Exception:
-                        pass
-                    return
+            # Rollback database transaction
+            frappe.db.rollback()
 
             error_msg = str(e)
             frappe.logger().error(f"Error processing submission {submission_id}: {error_msg}")
@@ -641,49 +325,26 @@ class FeedbackConsumer:
             # rows, which is why the 2026-06-09 stale-module-cache incident left
             # ZERO Error Log entries despite 858 failures. Re-log AFTER the
             # rollback and commit it so the record survives.
-            #
-            # Uses _safe_log_error (not a bare frappe.log_error) because
-            # log_error has itself been observed silently failing to
-            # persist when this consumer's connection is in a bad state --
-            # which is exactly the scenario this whole block exists to
-            # handle, so the logging call needs the same resilience as
-            # everything else here.
-            hint = ""
-            if isinstance(e, ImportError):
-                # Classic symptom of a long-running consumer whose cached
-                # modules predate a code change. The fix is a process
-                # restart, not a code change — say so loudly.
-                hint = (
-                    "\n\nLikely cause: this long-running consumer holds a "
-                    "STALE module cache from before a deploy. Restart the "
-                    "consumer process (it is supervisor-managed: "
-                    "sudo supervisorctl restart frappe-bench-feedback-consumer) "
-                    "so it reloads current code."
+            try:
+                hint = ""
+                if isinstance(e, ImportError):
+                    # Classic symptom of a long-running consumer whose cached
+                    # modules predate a code change. The fix is a process
+                    # restart, not a code change — say so loudly.
+                    hint = (
+                        "\n\nLikely cause: this long-running consumer holds a "
+                        "STALE module cache from before a deploy. Restart the "
+                        "consumer process (it is not supervisor-managed) so it "
+                        "reloads current code."
+                    )
+                frappe.log_error(
+                    message=f"Error processing submission {submission_id}: {error_msg}{hint}",
+                    title="Feedback Consumer Failure",
                 )
-            elif _is_dead_connection_error(e):
-                # Same long-running-process family of issue as the
-                # ImportError case above, but on the DB side instead of
-                # the Python-module side: this process's DB connection
-                # was left unusable by something earlier and nothing
-                # recovered it in time for this statement. The
-                # liveness-probe reconnect at the top of
-                # process_message, and the retry around begin(), are
-                # meant to catch this before it happens; seeing it here
-                # means both raced with a connection drop mid-message.
-                hint = (
-                    "\n\nLikely cause: this long-running consumer's DB "
-                    "connection was lost mid-message (dropped connection, "
-                    "network blip, or the DB server closing an idle "
-                    "connection). A reconnect has been attempted for the "
-                    "next attempt of this message; if this recurs "
-                    "repeatedly for many different submissions in a short "
-                    "window, that points at the DB/network link itself, "
-                    "not this specific submission."
-                )
-            self._safe_log_error(
-                message=f"Error processing submission {submission_id}: {error_msg}{hint}",
-                title="Feedback Consumer Failure",
-            )
+                frappe.db.commit()
+            except Exception:
+                # Never let logging failure mask the original error handling.
+                frappe.db.rollback()
 
             attempts = ((properties.headers or {}).get("attempts") or 0) + 1
             if attempts < MAX_ATTEMPTS:
@@ -704,19 +365,13 @@ class FeedbackConsumer:
                     f"Submission {submission_id} failed {MAX_ATTEMPTS} times, rejecting message"
                 )
                 try:
-                    if submission_id and isinstance(message_data, dict) and message_data.get("eval_type") == "rubric":
+                    if submission_id and message_data.get("eval_type") == "rubric":
                         mark_rubric_eval_failed(submission_id)
                     elif submission_id:
                         self.processor.mark_submission_failed(submission_id, error_msg)
                         frappe.db.commit()
-                except Exception:
-                    try:
-                        frappe.db.rollback()
-                    except Exception:
-                        try:
-                            self._reconnect_db()
-                        except Exception:
-                            pass
+                except:
+                    frappe.db.rollback()
 
                 ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
 
@@ -868,7 +523,7 @@ class FeedbackConsumer:
 
     def process_feedback_ready(self, submission_id, message_data):
         try:
-            self._begin_with_retry()
+            frappe.db.begin()
             if not self._claim_feedback_ready_processing(submission_id):
                 frappe.db.rollback()
                 return False
@@ -880,13 +535,7 @@ class FeedbackConsumer:
             frappe.db.commit()
             return True
         except Exception as sp_error:
-            try:
-                frappe.db.rollback()
-            except Exception:
-                try:
-                    self._reconnect_db()
-                except Exception:
-                    pass
+            frappe.db.rollback()
             frappe.logger().warning(f"SP state update failed for {submission_id}: {str(sp_error)}")
             raise
 
@@ -904,6 +553,48 @@ class FeedbackConsumer:
         except Exception as glific_error:
             frappe.logger().warning(f"Glific notification failed for {submission_id}: {str(glific_error)}")
             # Continue processing - notification failure shouldn't fail the entire message
+
+    # def _update_sp_state(self, submission_id, message_data):
+    #     """
+    #     Summer Program hook: advance PE state from submitted_awaiting_feedback
+    #     to feedback_ready (T12) after AI feedback is processed.
+
+    #     This is non-critical — if it fails, pe_dispatcher's handle_feedback_timeout
+    #     will catch it within 1-4 hours as a safety net.
+
+    #     The Glific notification is sent after this hook commits, so callbacks
+    #     from the feedback flow can read the updated ProgramEnrollment state.
+    #     """
+    #     try:
+    #         from tap_lms.summer_program.feedback_consumer_hook import on_feedback_ready
+
+    #         student_id = message_data.get("student_id")
+    #         result = on_feedback_ready(submission_id, student_id)
+
+    #         if result.get("status") == "transitioned":
+    #             frappe.logger().info(
+    #                 f"[SP] feedback_ready transition done for PE {result.get('pe')}"
+    #             )
+    #         elif result.get("status") == "error":
+    #             frappe.logger().warning(
+    #                 f"[SP] Hook returned error for {submission_id}: {result.get('message')}"
+    #             )
+    #         return result
+    #     except ImportError as e:
+    #         # CR-026: an ImportError here is almost never "SP module not
+    #         # installed" (it is) — it is a STALE module cache in this
+    #         # long-running consumer. Surface it instead of skipping silently so
+    #         # it is not mistaken for a benign no-op. Re-raise so process_message
+    #         # logs it durably and the message is NACKed (not silently acked).
+    #         frappe.logger().error(
+    #             f"[SP] ImportError resolving on_feedback_ready for {submission_id}: "
+    #             f"{str(e)} — consumer likely needs a restart (stale module cache)."
+    #         )
+    #         raise
+    #     except Exception as e:
+    #         frappe.logger().warning(f"[SP] State update failed for {submission_id}: {str(e)}")
+    #         # Re-raise so process_message logs it but continues
+    #         raise
 
     def send_glific_notification(self, message_data: Dict):
         """Send feedback notification via Glific with proper error handling.

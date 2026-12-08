@@ -25,6 +25,7 @@ from shared.submission.status import (
 )
 from shared.submission.object_naming import resolve_wire_submission_id
 from shared.profile.student import get_profile_fields
+from shared.db_retry import with_connection_guard
 
 try:
     from zoneinfo import ZoneInfo
@@ -443,6 +444,7 @@ def _completed_activities_for_unit(pe, learning_unit: str | None, table_fieldnam
     return []
 
 
+@with_connection_guard
 def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     """
     Status auto-activation: every call to this function (i.e. every
@@ -517,6 +519,15 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     and shared.submission.status.display_submission_status /
     display_result_status for the exact rules. submission_validity itself
     is passed through unchanged (raw).
+
+    CONNECTION RESILIENCE: this function is wrapped in
+    shared.db_retry.with_connection_guard, which proactively checks the
+    DB connection is alive before this function does any work, and
+    recovers transparently (one reconnect-and-retry) if a dead-connection
+    error (e.g. "cursor already closed") surfaces mid-call. This closes
+    the gap that previously let this exact function fail with an
+    unrecovered psycopg2.InterfaceError -- see that decorator's own
+    docstring for the full reasoning.
     """
     pe = get_active_program_enrollment(student_id)
 
@@ -673,6 +684,7 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
     return block
 
 
+@with_connection_guard
 def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dict:
     """
     DEFERRED-COMPLETION PROMOTION: this entrypoint also runs the deferred-
@@ -696,6 +708,9 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
     DISPLAY CORRECTIONS: the attached submission block's `status` and
     `result_status` are corrected via _build_submission_block -- see that
     function's own docstring for the exact rules.
+
+    CONNECTION RESILIENCE: wrapped in shared.db_retry.with_connection_guard
+    -- see get_sync_payload's own docstring for the full reasoning.
     """
     pe = get_active_program_enrollment(student_id)
 
@@ -727,6 +742,7 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
     }
 
 
+@with_connection_guard
 def get_profile_select_payload(student_id: str) -> dict:
     """Built for shared.auth.login.select_profile -- the one
     ownership-checked follow-up call after redeem_magic_link, per that
@@ -768,6 +784,12 @@ def get_profile_select_payload(student_id: str) -> dict:
     This entrypoint does not attach last_submission at all (it never has
     -- see tap_app/api/auth.py's own resume-payload shape), so it has no
     display-correction concerns of its own.
+
+    CONNECTION RESILIENCE: wrapped in shared.db_retry.with_connection_guard
+    -- see get_sync_payload's own docstring for the full reasoning. This
+    entrypoint is reached on every magic-link redemption and profile
+    select, i.e. every login, so it is just as exposed to a connection
+    gone stale between requests as /progress/sync is.
     """
     pe = get_active_program_enrollment(student_id)
 

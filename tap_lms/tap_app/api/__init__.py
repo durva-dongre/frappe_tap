@@ -12,6 +12,18 @@ distinct messages identical only in their first 60 chars collapsed onto
 the same code again, reintroducing the exact collision problem this
 function exists to solve. Long messages now get a short hash of the FULL
 message appended, so distinct long messages can never collide.
+
+FIX (cursor already closed): every call through this wrapper now opens
+with shared.db_retry.ensure_db_connection() -- a cheap SELECT 1 liveness
+probe that forces a reconnect if the connection left over from a prior
+request (or from gunicorn worker reuse) is dead. This is what closes the
+same class of failure feedback_handler/feedback_consumer.py already
+guards against for its own long-running process, but which previously had
+NO equivalent on any web-request-facing route -- see Error Log entries
+such as psycopg2.InterfaceError: cursor already closed raised from
+shared/profile/sync.py::get_sync_payload with no recovery at all. Since
+EVERY tap_app/api/*.py method goes through this one wrapper, this single
+addition covers all of them, not just sync.py.
 """
 
 from __future__ import annotations
@@ -30,6 +42,7 @@ import functools
 import frappe
 
 from shared.errors import SharedError
+from shared.db_retry import ensure_db_connection
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _SLUG_MAX_LEN = 60
@@ -61,6 +74,14 @@ def tap_app_method(fn):
     @frappe.whitelist(allow_guest=False)
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        # FIX: proactive liveness check before this request does ANY DB
+        # work. If a prior request on this same worker process left the
+        # connection dead (idle-in-transaction timeout, a network blip, a
+        # DB failover), this reconnects BEFORE fn() runs, instead of
+        # letting fn() discover the dead connection mid-call and raise a
+        # confusing, unrecovered "cursor already closed".
+        ensure_db_connection()
+
         try:
             result = fn(*args, **kwargs)
         except SharedError as e:
@@ -70,14 +91,46 @@ def tap_app_method(fn):
             frappe.local.response["error_code"] = _error_code_for(e)
             frappe.local.response["message"] = e.message
             return None
-        except Exception:
-            frappe.log_error(title="TapApp API unhandled error", message=frappe.get_traceback())
-            frappe.local.response.pop("error_code", None)
-            frappe.local.response.pop("message", None)
-            frappe.local.response.http_status_code = 500
-            frappe.local.response["error_code"] = "server_error"
-            frappe.local.response["message"] = "Internal server error"
-            return None
+        except Exception as exc:
+            from shared.db_retry import is_dead_connection_error, reconnect_db
+
+            # FIX: a dead connection that slipped past the pre-flight
+            # probe (died in the gap between the probe and fn(), or
+            # mid-call) gets exactly one reconnect-and-retry here, rather
+            # than being reported as an opaque 500 with no recovery
+            # attempted at all.
+            if is_dead_connection_error(exc):
+                frappe.logger().warning(
+                    f"tap_app_method: {fn.__module__}.{fn.__qualname__} hit a "
+                    f"dead connection ({exc}); reconnecting and retrying once.",
+                    exc_info=True,
+                )
+                try:
+                    reconnect_db()
+                    result = fn(*args, **kwargs)
+                except SharedError as e:
+                    frappe.local.response.pop("error_code", None)
+                    frappe.local.response.pop("message", None)
+                    frappe.local.response.http_status_code = e.http_status
+                    frappe.local.response["error_code"] = _error_code_for(e)
+                    frappe.local.response["message"] = e.message
+                    return None
+                except Exception:
+                    frappe.log_error(title="TapApp API unhandled error", message=frappe.get_traceback())
+                    frappe.local.response.pop("error_code", None)
+                    frappe.local.response.pop("message", None)
+                    frappe.local.response.http_status_code = 500
+                    frappe.local.response["error_code"] = "server_error"
+                    frappe.local.response["message"] = "Internal server error"
+                    return None
+            else:
+                frappe.log_error(title="TapApp API unhandled error", message=frappe.get_traceback())
+                frappe.local.response.pop("error_code", None)
+                frappe.local.response.pop("message", None)
+                frappe.local.response.http_status_code = 500
+                frappe.local.response["error_code"] = "server_error"
+                frappe.local.response["message"] = "Internal server error"
+                return None
 
         frappe.local.response.pop("error_code", None)
         frappe.local.response.pop("message", None)
