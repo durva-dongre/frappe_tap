@@ -61,15 +61,80 @@ True for this call -- there is no point re-checking course completion on
 every single activity call when this particular call didn't even
 complete its own unit.
 
-DEFERRED COMPLETION (THIS REVISION) -- "Reviewed-but-not-yet-Completed"
-without a doctype change
+BUGFIX (THIS REVISION) -- a FLAGGED submission must not, by itself,
+complete a unit or advance the course
+---------------------------------------------------------------------
+Previously, is_submission_valid(row) -- the submission signal fed into
+all_completion_signals_met / recompute_unit_status(_by_name) -- treated
+ANY "complete" result_status (shared.submission.status.
+is_submission_complete: both "Success - Original" AND "Success -
+Flagged") as sufficient to satisfy the submission leg of unit
+completion. is_submission_complete is correct for what IT is meant to
+answer ("does this submission count as done, for e.g. attempt-cap /
+weekly-counter bookkeeping purposes") -- the bug was reusing that same,
+broader definition as the gate for "is this unit actually finished and
+ready to advance the student to the next one."
+
+Concretely, this let a submission graded "Success - Flagged" -- i.e.
+plagiarism/AI-detection or some other review flag was raised -- combine
+with video_watched=1 and a graded quiz to satisfy
+all_completion_signals_met, which shared.profile.sync's
+_promote_deferred_units_to_completed then promoted straight to
+unit_status = "Completed", advancing next_unit_for / is_course_complete
+and moving the student on to the next unit even though their submission
+for the CURRENT unit was flagged, not cleanly valid.
+
+FIX: is_submission_valid now additionally requires
+shared.submission.status.is_validity_valid(sub.submission_validity) --
+i.e. the submission's own submission_validity field must say "valid"
+(case-insensitive), not merely have a "complete" result_status. A
+"Success - Flagged" submission (or a "Success - Original" one whose
+submission_validity nonetheless reads "invalid"/blank/None) no longer
+satisfies the submission completion signal, so it can no longer, by
+itself, flip a unit to "Completed" or advance the course.
+
+This does NOT change:
+  - completed_activities_for_row's own "submission" entry still uses
+    is_submission_valid -- so a flagged submission will also stop
+    showing "submission" as a completed activity for the unit, correctly
+    reflecting that the unit isn't actually finished yet. This is the
+    intended, consistent behavior: a frontend showing per-activity
+    done/pending state should not show "submission" as done for a
+    flagged result either.
+  - handle_review_result's own reward gate
+    (is_reward_eligible_and_valid) -- that was already independently
+    correct (reward requires "Success - Original" AND submission_validity
+    == "valid"); this fix brings the UNIT-COMPLETION gate into agreement
+    with the REWARD gate's own stricter definition, rather than changing
+    the reward gate itself.
+  - the stage flip to "feedback_tobe_viewed" in
+    shared.submission.review_result.handle_review_result, which is
+    (correctly) gated on is_submission_complete (completion, the broader
+    definition) rather than on strict validity -- a flagged submission
+    still lets the student see feedback and the enrollment still shows
+    "feedback_tobe_viewed" -> "feedback_viewed" on the next read; it just
+    no longer silently completes/advances the unit on its own.
+  - a submission's own `result_status`/`status` reporting on the wire
+    (shared/profile/sync.py's display corrections) -- those are a
+    separate, read-time-only display concern and are unaffected by this
+    completion-signal fix.
+
+A student whose submission comes back flagged therefore stays on the
+same unit (unit_status remains "In Progress", next_unit_for keeps
+reporting the SAME unit as next) until either a resubmission earns a
+cleanly-valid result, or some other process explicitly overrides
+submission_validity to "valid" for that row.
+
+DEFERRED COMPLETION -- "Reviewed-but-not-yet-Completed" without a
+doctype change
 -------------------------------------------------------------------------
 Product requirement: when a submission is graded and all three completion
-signals (video_watched, quiz graded, submission valid) become true, the
-unit must NOT immediately flip to "Completed" in the same call that
-processed the grading webhook. The student should see their feedback
-first; only once they are actively back in the app (calling /progress/sync)
-should the unit actually complete and the course advance.
+signals (video_watched, quiz graded, submission GENUINELY VALID -- see
+the bugfix above) become true, the unit must NOT immediately flip to
+"Completed" in the same call that processed the grading webhook. The
+student should see their feedback first; only once they are actively
+back in the app (calling /progress/sync) should the unit actually
+complete and the course advance.
 
 This revision deliberately does NOT add a new unit_status Select option
 (e.g. "Reviewed") -- no doctype changes were wanted. Instead, every
@@ -97,7 +162,7 @@ parameter:
     False, "all_signals_met": True} -- the new `all_signals_met` key
     (added to the UnitStatusResult shape, additive, ignored by every
     existing caller that doesn't read it) is what
-    shared.profile.sync's new promotion step keys off instead of relying
+    shared.profile.sync's promotion step keys off instead of relying
     on unit_status itself.
 
   - Promotion later (by sync.py, once the student is actively calling
@@ -107,26 +172,16 @@ parameter:
     and reports just_completed=True exactly as it always would have.
 
 force_recompute_if_all_signals_met (the next_unit_for self-heal helper)
-is updated to match: it now calls the by-name recompute with its default
-allow_complete=True, same as before this revision -- its job is purely to
-self-heal a row that SHOULD already show Completed but doesn't (e.g.
-because of a direct, out-of-band write to Submission fields), which is a
-different situation from the deliberate hold-back review_result.py now
-performs. It is therefore unaffected by this revision's new parameter
-and continues to promote a row straight to Completed when warranted. The
-deliberate hold-back only ever happens at the single call site in
-review_result.py that passes allow_complete=False; no other code path
-produces a "signals met but stored as In Progress" row, so this
-self-heal path and the deferred-completion path never fight each other
-over the same row at the same time in a way that matters: if sync's own
-promotion step (shared/profile/sync.py) hasn't yet promoted a row,
-next_unit_for's self-heal is capable of promoting it first (on a plain
-read, e.g. get_profile_scope) -- which is fine and intended: by the time
-*any* code path confirms the signals are met and chooses to actually
-write "Completed", the hold-back's purpose (don't complete in the exact
-same request that just graded it) has already been served, since
-force_recompute_if_all_signals_met only ever runs on a SEPARATE, later
-read, never inside handle_review_result's own call stack.
+is updated to match: it calls the by-name recompute with its default
+allow_complete=True -- its job is purely to self-heal a row that SHOULD
+already show Completed but doesn't (e.g. because of a direct, out-of-band
+write to Submission fields), which is a different situation from the
+deliberate hold-back review_result.py performs. It is therefore
+unaffected by the allow_complete parameter and continues to promote a row
+straight to Completed when warranted (and, after this revision's fix, is
+subject to the SAME stricter validity requirement via
+all_completion_signals_met -- a flagged submission will not self-heal
+into "Completed" either).
 
 CONCURRENCY
 ------------
@@ -160,11 +215,12 @@ completed_at is cleared back to NULL whenever a row's status moves away
 from "Completed" to something else. There is currently no code path that
 deliberately regresses a unit out of Completed, but recompute always
 re-derives status from the row's three component signals, so if a
-submission is ever invalidated/replaced after completion, the row could
-in principle fall back to "In Progress" -- clearing completed_at in that
-case keeps the timestamp from going stale, matching the "recompute fully
-from source signals on every call" philosophy already used for
-unit_status itself.
+submission is ever invalidated/replaced after completion (or, after this
+revision's fix, if a previously-"valid" submission's validity is later
+corrected to something else), the row could in principle fall back to
+"In Progress" -- clearing completed_at in that case keeps the timestamp
+from going stale, matching the "recompute fully from source signals on
+every call" philosophy already used for unit_status itself.
 
 BUGFIX -- infer_last_activity_type no longer always prefers "quiz":
 
@@ -177,7 +233,16 @@ precedence chain meant last_activity_type permanently reported "quiz"
 for any unit where the quiz happened to be graded before the (possibly
 much later) submission grading landed -- masking the more recent
 submission event indefinitely. See the function's own docstring below
-for the fix and its limits.
+for the fix and its limits. NOTE: infer_last_activity_type's own
+is_submission_valid check (for recency comparison) now inherits this
+revision's stricter validity requirement too -- a flagged submission no
+longer counts as "valid" there either, so last_activity_type for a unit
+whose most recent event is a flagged submission falls through to
+reporting "submission" via the plain existence check further down
+(`if submission: return "submission"`), not via the validity-gated
+recency-preference branch. This is intentional: "last activity was a
+submission" is still true and still reported; what changes is only
+whether that submission counts as validly completing the unit.
 
 COMPLETED ACTIVITIES (frontend convenience list)
 ---------------------------------------------------
@@ -190,10 +255,11 @@ done/pending state for "the unit the student is currently on" without
 re-deriving that itself from raw fields. It has no effect on unit_status
 or course-completion logic, which are untouched and continue to be
 computed exactly as before by recompute_unit_status /
-recompute_unit_status_by_name. It is unaffected by the deferred-
-completion change above: quiz-done state is always reported from
-is_quiz_graded directly, regardless of whether the owning unit's overall
-unit_status has been allowed to reach "Completed" yet.
+recompute_unit_status_by_name (now using the corrected,
+validity-gated is_submission_valid throughout). It is unaffected by the
+deferred-completion change above: quiz-done state is always reported
+from is_quiz_graded directly, regardless of whether the owning unit's
+overall unit_status has been allowed to reach "Completed" yet.
 
 BUGFIX (earlier revision) -- stale unit_status / row-not-found handling:
 -----------------------------------------------------------------------
@@ -251,7 +317,7 @@ from typing import Optional, TypedDict
 import frappe
 
 from shared.errors import InvalidInput, NotFound
-from shared.submission.status import is_submission_complete
+from shared.submission.status import is_submission_complete, is_validity_valid
 
 VALID_UNIT_TYPES = ("program", "event")
 UNIT_PROGRESS_CHILD_TABLE = "tabUnit Progress"
@@ -263,9 +329,10 @@ class UnitStatusResult(TypedDict, total=False):
     # Additive, optional key (not present on every call site's return --
     # existing callers that only read result["status"] / result["just_completed"]
     # are unaffected). True iff this call found all three completion
-    # signals (video_watched, quiz graded, submission valid) satisfied,
-    # REGARDLESS of whether allow_complete permitted the write that would
-    # make unit_status actually say "Completed". shared.profile.sync's
+    # signals (video_watched, quiz graded, submission GENUINELY VALID --
+    # see this module's bugfix docstring) satisfied, REGARDLESS of
+    # whether allow_complete permitted the write that would make
+    # unit_status actually say "Completed". shared.profile.sync's
     # promotion step reads this key to find rows that are "done in
     # substance" but were deliberately held back by review_result.py's
     # allow_complete=False call.
@@ -384,17 +451,46 @@ def is_quiz_graded(row) -> bool:
 
 def is_submission_valid(row) -> bool:
     """True iff this row's linked Submission counts toward unit completion.
-    Delegates the actual result_status classification to
-    shared.submission.status.is_submission_complete -- the single place
-    that set of values is defined -- instead of re-inlining the tuple
-    here."""
+
+    BUGFIX (this revision): previously this only checked
+    `sub.status == "Completed" and is_submission_complete(sub.result_status)`
+    -- which treats "Success - Flagged" as sufficient, same as a clean
+    "Success - Original". That is the correct definition for
+    is_submission_complete's OWN stated purpose (completion/attempt-cap
+    bookkeeping), but it is the WRONG gate for "has this unit genuinely
+    finished and earned advancement to the next one" -- a flagged result
+    means a review concern was raised and should not, by itself, silently
+    complete the unit or advance the course.
+
+    This now ALSO requires shared.submission.status.is_validity_valid(
+    sub.submission_validity) -- i.e. the submission's own
+    submission_validity field must say "valid" (case-insensitive, via
+    is_validity_valid), not merely have a "complete" result_status. A
+    "Success - Flagged" submission, or a "Success - Original" submission
+    whose submission_validity is nonetheless "invalid"/blank/None, no
+    longer satisfies this check.
+
+    This is the one function every completion-signal computation in this
+    module (all_completion_signals_met, recompute_unit_status,
+    recompute_unit_status_by_name) and completed_activities_for_row relies
+    on for the submission leg -- fixing it here fixes all of them
+    consistently in one place, exactly as this module's own design
+    intends (recompute* and completed_activities_for_row never re-inline
+    this condition themselves).
+    """
     submission = row.submission if hasattr(row, "submission") else row.get("submission")
     if not submission:
         return False
-    sub = frappe.db.get_value("Submission", submission, ["status", "result_status"], as_dict=True)
+    sub = frappe.db.get_value(
+        "Submission", submission, ["status", "result_status", "submission_validity"], as_dict=True
+    )
     if not sub:
         return False
-    return sub.status == "Completed" and is_submission_complete(sub.result_status)
+    return (
+        sub.status == "Completed"
+        and is_submission_complete(sub.result_status)
+        and is_validity_valid(sub.submission_validity)
+    )
 
 
 def completed_activities_for_row(row) -> list[str]:
@@ -415,8 +511,11 @@ def completed_activities_for_row(row) -> list[str]:
       row's overall unit_status's move to "Completed" is ever deferred,
       never this per-signal list.
     - "submission": is_submission_valid(row) is True (the linked
-      Submission exists and its result_status counts as complete --
-      shared.submission.status.is_submission_complete).
+      Submission exists, is Completed, its result_status counts as
+      complete, AND its submission_validity independently says "valid" --
+      see is_submission_valid's own docstring for this revision's fix). A
+      flagged submission will NOT show "submission" as done here anymore,
+      consistent with it not completing the unit either.
 
     Accepts either a Frappe Document child row (attribute access) or a
     plain dict (e.g. a frappe.db.sql(as_dict=True) row) -- same dual-shape
@@ -449,8 +548,15 @@ def all_completion_signals_met(row) -> bool:
     Completed" predicate, pulled out as its own named function so
     force_recompute_if_all_signals_met (below), the deferred-completion
     check in recompute_unit_status_by_name / recompute_unit_status, and
-    shared.profile.sync's new promotion step all share one definition
-    instead of independently-maintained copies of the same `and` chain."""
+    shared.profile.sync's promotion step all share one definition instead
+    of independently-maintained copies of the same `and` chain.
+
+    Inherits this revision's is_submission_valid fix automatically (it is
+    the single function this predicate delegates the submission leg to):
+    a flagged submission no longer satisfies this, so a unit cannot be
+    marked all-signals-met, cannot be promoted to "Completed", and cannot
+    advance the course, purely on the strength of a flagged result.
+    """
     video_watched = row.video_watched if hasattr(row, "video_watched") else row.get("video_watched")
     return bool(video_watched) and is_quiz_graded(row) and is_submission_valid(row)
 
@@ -459,7 +565,9 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
     """Defensive, read-path self-heal: if `current_unit_status` (the
     caller's already-known, possibly-stale value for this row) is not
     already "Completed", but a fresh re-check of the row's three raw
-    completion signals shows they are now ALL satisfied, this calls
+    completion signals shows they are now ALL satisfied (per
+    all_completion_signals_met, which after this revision requires
+    genuine submission validity, not merely "complete"), this calls
     recompute_unit_status_by_name(row_name) (with its default
     allow_complete=True, so a genuinely-met row is legitimately promoted
     straight to "Completed" here) to bring the stored unit_status back in
@@ -478,16 +586,16 @@ def force_recompute_if_all_signals_met(row_name: str, current_unit_status: str) 
     noticing the signals had all become true, until some unrelated write
     happened to touch the row again.
 
-    This is deliberately a DIFFERENT situation from the new deferred-
+    This is deliberately a DIFFERENT situation from the deferred-
     completion hold-back (allow_complete=False) that
-    shared.submission.review_result.handle_review_result now uses at
-    grade time: that hold-back is a deliberate, one-call choice to not
-    complete the unit in the exact same request that just graded it, so
-    the student can see feedback first. By the time ANY separate, later
-    call (this self-heal included) observes the signals are met, that
-    purpose has already been served -- there is no reason for THIS
-    function to also hold back, so it keeps its original, simpler
-    behavior of promoting straight to Completed when warranted.
+    shared.submission.review_result.handle_review_result uses at grade
+    time: that hold-back is a deliberate, one-call choice to not complete
+    the unit in the exact same request that just graded it, so the
+    student can see feedback first. By the time ANY separate, later call
+    (this self-heal included) observes the signals are met, that purpose
+    has already been served -- there is no reason for THIS function to
+    also hold back, so it keeps its original, simpler behavior of
+    promoting straight to Completed when warranted.
 
     Deliberately narrow in scope: this does ONE fresh signal check (via
     find_unit_progress_row_by_name_global, a lightweight direct SQL read,
@@ -537,15 +645,23 @@ def recompute_unit_status_by_name(unit_progress_row_name: str, allow_complete: b
     preserved under the "status" key; callers that only need the string
     read result["status"].
 
-    allow_complete (new in this revision; default True, matching every
-    behavior before this revision): when False, this function still
-    fully evaluates all three completion signals and reports
-    all_signals_met accurately, but will NEVER itself write "Completed"
-    to unit_status or stamp completed_at, even if every signal says it
-    should. In that case the stored status is left (or set) to
-    "In Progress" instead, and just_completed is always False. Pass
-    allow_complete=False ONLY from a call site that deliberately wants to
-    defer the real completion to a later call -- currently, only
+    all_signals_met (and therefore any eventual "Completed" write this
+    function performs) now requires the submission leg to be GENUINELY
+    VALID, not merely "complete" -- see this module's bugfix docstring
+    and is_submission_valid's own docstring. A submission graded
+    "Success - Flagged" no longer satisfies this, so a unit linked only
+    to a flagged submission stays at "In Progress" regardless of
+    allow_complete.
+
+    allow_complete (default True, matching every behavior before the
+    deferred-completion feature was introduced): when False, this
+    function still fully evaluates all three completion signals and
+    reports all_signals_met accurately, but will NEVER itself write
+    "Completed" to unit_status or stamp completed_at, even if every
+    signal says it should. In that case the stored status is left (or
+    set) to "In Progress" instead, and just_completed is always False.
+    Pass allow_complete=False ONLY from a call site that deliberately
+    wants to defer the real completion to a later call -- currently, only
     shared.submission.review_result.handle_review_result at grade time
     (see module docstring, "DEFERRED COMPLETION"). Every other caller
     should omit this parameter (or pass True explicitly) to get the
@@ -614,34 +730,10 @@ def recompute_unit_status_by_name(unit_progress_row_name: str, allow_complete: b
 
     # If the row had previously been marked Completed but one of its
     # three component signals is no longer satisfied (e.g. a submission
-    # was invalidated/replaced after completion), the row regresses out
-    # of Completed -- clear the now-stale completed_at rather than
-    # leaving a timestamp that no longer reflects reality. This can also
-    # happen, harmlessly, if allow_complete=False is ever passed for a
-    # row that was already Completed from an earlier call: that combination
-    # is not expected from any real caller today (review_result.py only
-    # passes allow_complete=False on first grading, before completion),
-    # but if it ever occurred, this branch would correctly refuse to
-    # un-complete an already-completed row -- see the allow_complete
-    # branch above, which only ever applies when all_signals_met is True;
-    # an already-"Completed" row with all signals still met simply stays
-    # "Completed" in that case (new_status starts as row.unit_status,
-    # and the allow_complete=False branch only runs inside
-    # `if all_signals_met`, unconditionally setting new_status =
-    # "In Progress" -- so this WOULD incorrectly regress an
-    # already-completed row back to "In Progress" if allow_complete=False
-    # were ever passed for a row already at "Completed". No current
-    # caller does this: handle_review_result passes allow_complete=False
-    # only via the deferred path at grade time, before the row has ever
-    # been promoted, and once promoted by sync.py's own
-    # allow_complete=True call, review_result.py never recomputes that
-    # same row again for the same grading event (feedback_ready_processed_at
-    # guards a second reward, and there is no second recompute call for an
-    # already-rewarded submission). This asymmetry is intentionally
-    # documented here rather than silently guarded against, so a future
-    # caller introducing a second allow_complete=False call site on an
-    # already-Completed row sees this warning rather than silently
-    # uncompleting a finished unit.
+    # was invalidated/replaced after completion, or its validity was
+    # corrected after the fact), the row regresses out of Completed --
+    # clear the now-stale completed_at rather than leaving a timestamp
+    # that no longer reflects reality.
     if old_status == "Completed" and new_status != "Completed" and row.completed_at:
         clear_completed_at = True
 
@@ -683,15 +775,17 @@ def recompute_unit_status(row, allow_complete: bool = True) -> UnitStatusResult:
     the caller is responsible for saving the parent doc. Returns
     {"status": ..., "just_completed": ..., "all_signals_met": ...} -- see
     module docstring and recompute_unit_status_by_name's docstring above
-    for the exact meaning of just_completed and the new allow_complete /
-    all_signals_met behavior.
+    for the exact meaning of just_completed and the allow_complete /
+    all_signals_met behavior, and for this revision's fix requiring
+    genuine submission validity (not merely "complete") for the
+    submission leg of all_signals_met.
 
     allow_complete defaults to True, matching every caller's behavior
-    before this revision (shared/progress/activities.py's
-    submit_video_watched and submit_quiz both call this with no explicit
-    value, so they are completely unaffected by this revision). Pass
-    allow_complete=False only from a call site that deliberately wants to
-    hold back completion -- no current doc-based caller needs to; the
+    before the deferred-completion feature was introduced
+    (shared/progress/activities.py's submit_video_watched and submit_quiz
+    both call this with no explicit value). Pass allow_complete=False
+    only from a call site that deliberately wants to hold back
+    completion -- no current doc-based caller needs to; the
     deferred-completion call site (review_result.py) uses the by-name
     variant, not this one, since it operates on a submission's owning row
     by name, not on an already-loaded parent document.
@@ -746,11 +840,25 @@ def infer_last_activity_type(row) -> Optional[str]:
     comparing the linked Submission's own `modified` timestamp (bumped on
     every grading-pipeline update -- see shared/submission/review_result.py)
     against this Unit Progress row's own `modified` timestamp. If the
-    submission is valid/graded (is_submission_valid) and its own
-    `modified` is at or after this row's `modified`, the submission is
-    reported as more recent than quiz -- this directly fixes the reported,
-    concrete case (grading landing after the quiz was already recorded)
-    without claiming perfect fidelity for every conceivable interleaving.
+    submission is valid/graded (is_submission_valid -- after this
+    revision's fix, this means GENUINELY valid, not merely "complete") and
+    its own `modified` is at or after this row's `modified`, the
+    submission is reported as more recent than quiz -- this directly fixes
+    the reported, concrete case (grading landing after the quiz was
+    already recorded) without claiming perfect fidelity for every
+    conceivable interleaving.
+
+    NOTE (this revision): because is_submission_valid now requires
+    genuine validity, a FLAGGED submission no longer qualifies for this
+    recency-preference branch. It still falls through to the plain
+    existence check later in this function (`if submission: return
+    "submission"`), so "last activity was a submission" is still reported
+    correctly for a flagged result -- what changes is only that a flagged
+    submission can no longer win a tie-break against a quiz graded
+    earlier the same way a genuinely valid one would (the validity-gated
+    branch is specifically about preferring a *valid* submission's
+    recency over "quiz was ever graded"; a flagged submission falls back
+    to the simpler, order-independent precedence below instead).
 
     Accepts either a Frappe Document child row (attribute access, with
     row.modified present as a live field) or a plain dict such as the
