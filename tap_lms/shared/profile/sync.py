@@ -79,22 +79,39 @@ def _activate_if_inactive_and_persist(pe_doc) -> bool:
 # DEFERRED-COMPLETION PROMOTION
 # ---------------------------------------------------------------------------
 #
-# Background: shared.submission.review_result.handle_review_result now
-# calls recompute_unit_status_by_name(row["name"], allow_complete=False)
-# at grade time, which deliberately never writes "Completed" even when
-# every completion signal (video_watched, quiz graded, submission valid)
-# is satisfied -- the row is left reporting "In Progress" in its stored
+# Background: shared.submission.review_result.handle_review_result calls
+# recompute_unit_status_by_name(row["name"], allow_complete=False) at
+# grade time, which deliberately never writes "Completed" even when every
+# completion signal (video_watched, quiz graded, submission valid) is
+# satisfied -- the row is left reporting "In Progress" in its stored
 # unit_status, with the real "all signals met" state readable only by
 # re-checking the row's raw fields (see
 # shared.progress.unit_progress.all_completion_signals_met).
 #
-# This is the other half of that mechanism: the ONLY place a program-track
-# Unit Progress row is actually allowed to flip to "Completed" after a
-# grading event is here, inside get_sync_payload (and
-# get_profile_select_payload, so a login/resume read catches it too),
-# because reaching this code means the student is actively back in the
-# app checking in -- the exact moment the product wants to treat "the
-# student has had the opportunity to see their feedback" as satisfied.
+# WHEN PROMOTION RUNS (REVISED -- this is the behavior change in this
+# revision): promotion to "Completed" + course-advance used to run
+# unconditionally at the top of every get_sync_payload /
+# get_last_submission_payload / get_profile_select_payload call, whether
+# or not that specific call was actually about to hand the student their
+# submission's feedback. That meant a plain login, or a sync call that
+# happened to find nothing new to report, could still silently complete a
+# unit and advance the course -- and, combined with
+# shared.internal.magic_link.mint_magic_link_for_last_submission's own
+# (now-removed) stage-flipping side effect, a unit could complete purely
+# because a reminder job minted a notification link, with the student
+# never having opened the app.
+#
+# Promotion is now folded into _deliver_feedback_and_promote (below),
+# which is the ONLY call site for _promote_deferred_units_to_completed in
+# this file, and which itself is only ever invoked from the one branch of
+# get_sync_payload / get_last_submission_payload where a last_submission
+# block is actually being resolved and attached to the response. In other
+# words: "the student's feedback for this submission is being delivered
+# to them right now" and "this unit may complete and the course may
+# advance" are now the SAME event, driven exclusively by a real sync
+# read, never by a bystander poll, a login, or a link being minted.
+# get_profile_select_payload no longer calls promotion at all -- logging
+# in never completes a unit.
 #
 # No doctype change was made for any of this: there is no new "Reviewed"
 # status value anywhere. A row sitting in this deferred state is stored,
@@ -127,8 +144,7 @@ def _promote_deferred_units_to_completed(pe) -> dict:
     shared.progress.unit_progress's module docstrings for the explicit
     program-track-only scoping of this feature).
 
-    Returns a dict describing what happened, consumed directly by
-    get_sync_payload / get_profile_select_payload:
+    Returns a dict describing what happened:
         {
             "promoted_any": bool,
             "course_completed": bool | None,   # None if nothing promoted
@@ -138,8 +154,12 @@ def _promote_deferred_units_to_completed(pe) -> dict:
     If nothing needed promoting, returns
     {"promoted_any": False, "course_completed": None, "next_learning_unit_id": None}
     and makes no writes at all (not even pe.last_activity_at) -- this
-    function is called unconditionally at the very top of both read paths
-    on every call, so it must be a true no-op in the common case.
+    function is now called ONLY from _deliver_feedback_and_promote, which
+    is itself only reached when a submission block is actually being
+    delivered, but it remains a true no-op in the common case where that
+    submission's own unit isn't actually all-signals-met yet (e.g. the
+    submission just graded is itself the only thing missing, and hasn't
+    yet been counted, or the unit's video/quiz aren't both done).
     """
     promoted_rows = []
     for row in pe.unit_progress:
@@ -182,6 +202,50 @@ def _promote_deferred_units_to_completed(pe) -> dict:
         "course_completed": False,
         "next_learning_unit_id": next_unit_for(pe),
     }
+
+
+def _deliver_feedback_and_promote(pe, submission_row) -> dict:
+    """The ONE place "feedback_tobe_viewed" -> "feedback_viewed" gets set
+    AND deferred unit-completion gets promoted -- folded into a single
+    call so the two can never happen independently of one another. This
+    is called exactly once per sync-family call, and only from the one
+    branch where submission_row is a real, resolved last_submission that
+    is actually about to be attached to the response -- i.e. the student
+    is genuinely receiving their feedback in this call.
+
+    Never called from shared.internal.magic_link
+    (mint_magic_link_for_last_submission is a pure read -- see that
+    module's docstring) and never called from a sync branch that isn't
+    delivering a submission block at all (the plain "changed: false, no
+    fallback submission" path, or get_profile_select_payload, which
+    attaches no submission block ever).
+
+    submission_row is accepted but currently only used to make the call
+    site read naturally ("deliver THIS submission's feedback, and
+    promote"); the actual promotion step
+    (_promote_deferred_units_to_completed) still scans all of pe's
+    program-track rows, since more than one unit's signals could have
+    become fully met since the student was last active (e.g. several
+    submissions graded while they were away).
+
+    Steps:
+      1. Flips stage feedback_tobe_viewed -> feedback_viewed (was
+         _mark_feedback_viewed_if_pending, called standalone before this
+         revision; now always paired with step 2 so the two can never
+         drift apart).
+      2. Runs _promote_deferred_units_to_completed(pe), saving pe if
+         anything was actually promoted.
+
+    Returns _promote_deferred_units_to_completed's own result dict, so
+    the caller can refresh any response fields (current_learning_unit,
+    course_completed, etc.) that the promotion may have changed, within
+    this same response.
+    """
+    _mark_feedback_viewed_if_pending(pe)
+    promotion = _promote_deferred_units_to_completed(pe)
+    if promotion["promoted_any"]:
+        pe.save(ignore_permissions=True)
+    return promotion
 
 
 def _is_same_ist_calendar_day(dt) -> bool:
@@ -233,10 +297,7 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
     as `last_submission`, or (None, False) if there is nothing to report
     at all.
 
-    RESTORED BEHAVIOR -- sync respects last_updated_epoch again: the
-    "always return the single most recent submission regardless of
-    last_updated_epoch" temporary behavior has been reverted. This now
-    performs the original two-step lookup:
+    Performs the original two-step lookup:
 
       1. Strict, epoch-gated lookup (_query_last_submission with
          since_epoch=last_updated_epoch or 0): only a submission whose own
@@ -256,12 +317,12 @@ def _find_last_submission_row(student_id: str, program_enrollment_name: str, las
          doesn't qualify either, returns (None, False): nothing to
          report.
 
-    Both before and after this revert, lookups remain scoped to
-    program_enrollment_name (the CURRENTLY ACTIVE enrollment): this
-    excludes submissions left over from a prior/inactive enrollment, and
-    event-track submissions anchored to a past enrollment are still never
-    surfaced here (event resume state is reported exclusively via
-    shared.events.enrollment.is_enrolled, per API_Reference.md §8.2).
+    Lookups remain scoped to program_enrollment_name (the CURRENTLY
+    ACTIVE enrollment): this excludes submissions left over from a prior/
+    inactive enrollment, and event-track submissions anchored to a past
+    enrollment are still never surfaced here (event resume state is
+    reported exclusively via shared.events.enrollment.is_enrolled, per
+    API_Reference.md §8.2).
 
     "submission_validity" is included in fields so _build_submission_block
     can pass it through to the wire shape, and use it to apply the
@@ -340,16 +401,17 @@ def _completion_fields_for_submission(last_submission: dict, pe) -> dict:
     handle_review_result now grades with allow_complete=False, a
     submission's owning Unit Progress row may still be sitting at
     unit_status == "In Progress" even though every completion signal is
-    actually met, right up until get_sync_payload's own
-    _promote_deferred_units_to_completed call (run earlier in the SAME
-    get_sync_payload invocation, before this helper is reached) has had a
-    chance to promote it. Because that promotion always runs first, by
-    the time THIS function reads row["unit_status"] for a submission
-    belonging to THIS same pe, the row will already reflect "Completed"
-    if it was eligible -- so this function's own logic (checking
-    row["unit_status"] == "Completed") requires no change at all to
-    correctly report unit_completed/course_completed for a just-promoted
-    row.
+    actually met, right up until THIS SAME CALL's own
+    _deliver_feedback_and_promote invocation (run earlier in the SAME
+    get_sync_payload/get_last_submission_payload invocation, before this
+    helper is reached) has had a chance to promote it. Because that
+    promotion always runs first whenever a last_submission block is being
+    built at all, by the time THIS function reads row["unit_status"] for
+    a submission belonging to THIS same pe, the row will already reflect
+    "Completed" if it was eligible -- so this function's own logic
+    (checking row["unit_status"] == "Completed") requires no change at
+    all to correctly report unit_completed/course_completed for a
+    just-promoted row.
 
     COURSE-COMPLETION SCOPING: course_completed / next_learning_unit_id
     are only meaningful for a PROGRAM-track row, and only when that row's
@@ -458,26 +520,41 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     no-op, which is correct: sync must keep working for a completed
     enrollment without ever resurrecting its status.
 
-    DEFERRED-COMPLETION PROMOTION: immediately after the activation
-    check, and likewise BEFORE the changed/unchanged short-circuit, this
-    function calls _promote_deferred_units_to_completed(pe). This is the
-    one and only place a program-track Unit Progress row that
-    review_result.py deliberately held back (allow_complete=False, at
-    grade time) actually gets promoted to "Completed" -- see that
-    function's own docstring and shared.submission.review_result /
-    shared.progress.unit_progress's module docstrings for the full
-    mechanism. If anything was promoted, this call also bumps
-    pe.last_activity_at and stamps course-completion bookkeeping
-    (mark_course_completed / next_learning_unit_id) exactly as
-    review_result.py itself used to, just moved here and gated on "the
-    student is actively syncing" instead of "grading just happened".
+    DEFERRED-COMPLETION PROMOTION -- NOW GATED ON FEEDBACK DELIVERY (this
+    revision): unlike a previous revision, promotion to "Completed" +
+    course-advance no longer runs unconditionally at the top of this
+    function. It now runs ONLY inside the one branch (in either the
+    changed:false/fallback-resurface case, or the changed:true case) where
+    a last_submission block is actually being resolved and attached to
+    the response -- via _deliver_feedback_and_promote(pe, submission),
+    which also performs the "feedback_tobe_viewed" -> "feedback_viewed"
+    stage flip in that same call. See this module's "DEFERRED-COMPLETION
+    PROMOTION" block comment above _promote_deferred_units_to_completed
+    for the full reasoning: "the student's feedback is being delivered"
+    and "the unit may complete and the course may advance" are now one
+    and the same event, and that event can only be driven by a real sync
+    read -- never by a login, a plain sync call with nothing new to
+    report, or a magic-link mint.
 
-    Because a promotion bumps pe.last_activity_at, the normal
-    current_epoch <= last_updated_epoch "nothing changed" check below
-    will naturally and correctly report changed: True on this call when a
-    promotion just occurred -- no separate force-true flag is needed, the
-    existing epoch mechanism already does the right thing once
-    last_activity_at has been bumped by the promotion itself.
+    Because a promotion bumps pe.last_activity_at, a client whose current
+    call reports changed: false (nothing new as of its own
+    last_updated_epoch) but happens to also pick up the same-day fallback
+    resurface will have promotion applied on THIS call, but current_epoch
+    was already computed (and the "changed: false" decision already made)
+    before that happened -- the response still correctly reports
+    changed: false for this call (the client already knew
+    last_updated_epoch, and nothing OTHER than the resurfaced submission
+    and the promotion it triggers is new), and the client picks up the
+    promotion's full downstream effects (new current_learning_unit, etc.)
+    on its very next sync call once last_activity_at's new value exceeds
+    the last_updated_epoch it now holds.
+
+    On the changed: true path, where a last_submission is resolved and
+    delivered, this function re-resolves current_learning_unit /
+    completed_activities / last_activity_type / course_completed /
+    last_completed_unit AFTER promotion runs, so THIS SAME response
+    already reflects a promotion that just happened, instead of requiring
+    one more round-trip to see it.
 
     The "status" field is added to the returned payload ONLY when this
     call's activation check just flipped the status (never otherwise) --
@@ -503,14 +580,13 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     independent of whether the owning unit's overall unit_status has been
     promoted to "Completed" yet.
 
-    LAST_SUBMISSION -- RESPECTS last_updated_epoch AGAIN:
-    _find_last_submission_row now performs its original epoch-gated
+    LAST_SUBMISSION: _find_last_submission_row performs its epoch-gated
     lookup (see that function's own docstring): on the changed:false
     early-return path below, a submission is only attached if it either
     is new since last_updated_epoch, or qualifies for the same-day/
     terminal-status fallback resurface (tagged "stale_resurface": True in
     that case). On the changed:true path further down, the same function
-    is used, with the same semantics -- a client is no longer handed the
+    is used, with the same semantics -- a client is never handed the
     latest submission unconditionally on every call.
 
     DISPLAY CORRECTIONS: whenever a submission block is attached here (via
@@ -532,9 +608,11 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
     pe = get_active_program_enrollment(student_id)
 
     status_just_changed = _activate_if_inactive_and_persist(pe)
-    promotion = _promote_deferred_units_to_completed(pe)
-    if promotion["promoted_any"]:
-        pe.save(ignore_permissions=True)
+
+    # NOTE: deferred-unit promotion no longer runs here unconditionally.
+    # It runs only inside _deliver_feedback_and_promote, called below,
+    # only in the branch where a last_submission block is actually
+    # resolved and attached to the response.
 
     current_epoch = int(pe.last_activity_at.timestamp()) if pe.last_activity_at else 0
 
@@ -543,18 +621,21 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         if status_just_changed:
             payload["status"] = pe.status
 
-        # Respects last_updated_epoch: only attaches a submission here if
-        # it's genuinely new since last_updated_epoch, or qualifies for
-        # the same-day/terminal-status fallback resurface.
+        # Only attaches a submission here if it's genuinely new since
+        # last_updated_epoch, or qualifies for the same-day/terminal-
+        # status fallback resurface.
         fallback_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
         if fallback_submission and is_fallback:
             own_epoch = int(fallback_submission.modified.timestamp()) if fallback_submission.modified else current_epoch
+            # Feedback is genuinely being delivered on this call (the
+            # fallback resurface case) -- this is exactly the point where
+            # stage flips and promotion (if warranted) happens.
+            _deliver_feedback_and_promote(pe, fallback_submission)
             payload["last_submission"] = {
                 **_build_submission_block(fallback_submission, pe),
                 "updated_at": own_epoch,
                 "stale_resurface": True,
             }
-            _mark_feedback_viewed_if_pending(pe)
         return payload
 
     course_complete = is_course_complete(pe)
@@ -596,13 +677,36 @@ def get_sync_payload(student_id: str, last_updated_epoch: int) -> dict:
         # already-seen submission look freshly changed on every such
         # call.
         own_epoch = int(last_submission.modified.timestamp()) if last_submission.modified else current_epoch
+
+        # THIS is the one and only place promotion happens on this path:
+        # exactly when a last_submission block is actually being
+        # delivered to the client. Also flips feedback_tobe_viewed ->
+        # feedback_viewed, atomically with the promotion check.
+        promotion = _deliver_feedback_and_promote(pe, last_submission)
+
+        # Re-resolve fields that promotion may have changed, so THIS same
+        # response already reflects it instead of waiting one more
+        # round-trip.
+        if promotion["promoted_any"]:
+            course_complete = is_course_complete(pe)
+            current_learning_unit = resolve_current_unit_for_track(pe, "program", fallback_resolver=next_unit_for)
+            payload["current_learning_unit"] = current_learning_unit
+            payload["completed_activities"] = _completed_activities_for_unit(pe, current_learning_unit)
+            payload["last_activity_type"] = resolve_last_activity_type_for_track(pe, "program")
+            payload["updated_at"] = int(pe.last_activity_at.timestamp()) if pe.last_activity_at else current_epoch
+            if course_complete:
+                payload["course_completed"] = True
+                payload["last_completed_unit"] = _resolve_last_completed_unit_for_track(pe)
+            elif "course_completed" in payload:
+                payload["course_completed"] = False
+                payload.pop("last_completed_unit", None)
+
         payload["last_submission"] = {
             **_build_submission_block(last_submission, pe),
             "updated_at": own_epoch,
         }
         if is_fallback:
             payload["last_submission"]["stale_resurface"] = True
-        _mark_feedback_viewed_if_pending(pe)
     return payload
 
 
@@ -687,22 +791,31 @@ def _build_submission_block(last_submission: dict, pe) -> dict:
 @with_connection_guard
 def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dict:
     """
-    DEFERRED-COMPLETION PROMOTION: this entrypoint also runs the deferred-
-    completion promotion step before resolving anything else, for the
-    same reason get_sync_payload does -- a client that polls
-    /progress/last_submission directly (rather than /progress/sync) must
-    see the same promoted state, including unit_completed/course_completed
-    on the submission block itself (via _build_submission_block ->
+    DEFERRED-COMPLETION PROMOTION -- NOW GATED ON FEEDBACK DELIVERY (this
+    revision): this entrypoint no longer runs
+    _promote_deferred_units_to_completed unconditionally before resolving
+    anything else. Promotion now happens only inside
+    _deliver_feedback_and_promote, called below, exactly in the branch
+    where last_submission is actually resolved -- i.e. only when this
+    call is genuinely about to deliver a submission's feedback to the
+    client. A client that polls /progress/last_submission and finds
+    nothing new (has_update: False) triggers no promotion and no stage
+    flip at all.
+
+    When last_submission IS resolved, this entrypoint sees the same
+    promoted state a /progress/sync call delivering the same submission
+    would, including unit_completed/course_completed on the submission
+    block itself (via _build_submission_block ->
     _completion_fields_for_submission, which reads the Unit Progress
     row's unit_status -- so this row must already be promoted by the time
-    that read happens).
+    that read happens, which it is: _deliver_feedback_and_promote runs
+    before _build_submission_block is called).
 
-    RESPECTS last_updated_epoch AGAIN: _find_last_submission_row's
-    original epoch-gated behavior has been restored (see that function's
-    own docstring), so has_update now correctly reflects whether a
-    genuinely new submission exists past last_updated_epoch, or whether
-    the same-day/terminal-status fallback resurface applies (tagged
-    "stale_resurface": True in that case) -- not an unconditional
+    RESPECTS last_updated_epoch: _find_last_submission_row's epoch-gated
+    behavior (see that function's own docstring) determines has_update --
+    whether a genuinely new submission exists past last_updated_epoch, or
+    whether the same-day/terminal-status fallback resurface applies
+    (tagged "stale_resurface": True in that case) -- not an unconditional
     "whatever the latest submission is" on every call.
 
     DISPLAY CORRECTIONS: the attached submission block's `status` and
@@ -714,10 +827,6 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
     """
     pe = get_active_program_enrollment(student_id)
 
-    promotion = _promote_deferred_units_to_completed(pe)
-    if promotion["promoted_any"]:
-        pe.save(ignore_permissions=True)
-
     base = {"points": pe.points or 0, "gems": pe.gems or 0}
 
     last_submission, is_fallback = _find_last_submission_row(student_id, pe.name, last_updated_epoch or 0)
@@ -728,7 +837,11 @@ def get_last_submission_payload(student_id: str, last_updated_epoch: int) -> dic
         int(last_submission.created_at.timestamp()) if last_submission.created_at else 0
     )
 
-    _mark_feedback_viewed_if_pending(pe)
+    # Feedback is genuinely being delivered on this call -- this is
+    # exactly the point where stage flips and promotion (if warranted)
+    # happens, atomically.
+    _deliver_feedback_and_promote(pe, last_submission)
+
     block = {
         **_build_submission_block(last_submission, pe),
         "updated_at": sub_epoch,
@@ -751,14 +864,19 @@ def get_profile_select_payload(student_id: str) -> dict:
     /auth/redeem and /auth/select_profile, so a client sees an identical
     shape regardless of which login entrypoint it came through.
 
-    DEFERRED-COMPLETION PROMOTION: this entrypoint also runs
-    _promote_deferred_units_to_completed before resolving
-    current_learning_unit/course_completed, for the same reason
-    get_sync_payload does -- a student logging back in (redeem_magic_link
-    / select_profile) is just as much "actively back in the app" as a
-    plain sync call, so a unit that was held at "In Progress" pending
-    promotion since their last session must complete and advance right
-    here too, not only on a subsequent /progress/sync call.
+    NO DEFERRED-COMPLETION PROMOTION HERE AT ALL (this revision): a
+    previous revision ran _promote_deferred_units_to_completed
+    unconditionally on every login/profile-select call, on the reasoning
+    that "actively back in the app" was a good enough proxy for "about to
+    see their feedback." That proxy was too broad: this entrypoint never
+    attaches a last_submission block and never flips feedback_viewed (see
+    below), so a student logging in could silently have a unit promoted
+    and their course advanced without ever being shown which submission
+    triggered it. Promotion is now driven exclusively by a real
+    /progress/sync or /progress/last_submission call that actually
+    resolves and delivers a last_submission block -- see
+    shared.profile.sync._deliver_feedback_and_promote. Logging in never
+    promotes anything.
 
     Status auto-activation: same activation check as get_sync_payload
     above -- every call here flips pe.status from "default"/"no_activity"
@@ -783,7 +901,8 @@ def get_profile_select_payload(student_id: str) -> dict:
 
     This entrypoint does not attach last_submission at all (it never has
     -- see tap_app/api/auth.py's own resume-payload shape), so it has no
-    display-correction concerns of its own.
+    display-correction concerns of its own, and never calls
+    _mark_feedback_viewed_if_pending / _deliver_feedback_and_promote.
 
     CONNECTION RESILIENCE: wrapped in shared.db_retry.with_connection_guard
     -- see get_sync_payload's own docstring for the full reasoning. This
@@ -795,9 +914,9 @@ def get_profile_select_payload(student_id: str) -> dict:
 
     status_just_changed = _activate_if_inactive_and_persist(pe)
 
-    promotion = _promote_deferred_units_to_completed(pe)
-    if promotion["promoted_any"]:
-        pe.save(ignore_permissions=True)
+    # NOTE: deferred-unit promotion is deliberately NOT run here. Logging
+    # in / selecting a profile never completes a unit or advances the
+    # course -- see this function's own docstring above.
 
     profile = get_profile_fields(student_id)
     course_complete = is_course_complete(pe)

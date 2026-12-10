@@ -25,28 +25,99 @@ TapApp Worker request path. It exposes two whitelisted endpoints:
         own docstring below for the full access-scope and secret-rotation
         notes, carried over unchanged.
 
-  - mint_magic_link_for_last_submission
-        New. Given a phone number alone, resolves the single most
-        recently updated submission across every student on that phone
-        (reusing the exact same "last submission" scoping
-        shared.profile.sync._find_last_submission_row already uses for
-        /progress/sync: scoped to that student's own ACTIVE
-        ProgramEnrollment, ordered by `modified desc`), classifies its
-        status as one of "valid" / "invalid" / "pending" / "not_submitted",
-        marks the owning enrollment's stage "feedback_viewed" if it was
-        "feedback_tobe_viewed" (the exact same side effect
-        shared.profile.sync._mark_feedback_viewed_if_pending performs on
-        every sync/last_submission read), and mints a magic link (dest_type
-        "feedback", dest_id the submission's own name) pointing a
-        caller (e.g. a WhatsApp "your feedback is ready" message) at that
-        submission.
+        Also accepts an optional student_id, appended to the returned
+        magic_link_url as an unsigned ?st_id=<student_id> query param --
+        see _append_student_id_param below.
 
-        A phone can have more than one Student (siblings) -- see
-        shared.auth.roster.get_students_for_phone. This function looks at
-        EVERY student on the phone and returns the single most recently
-        updated submission across all of them (the same "whichever
-        sibling has the freshest update" shape already implied by this
-        phone-scoped login flow), not just the first student's.
+  - mint_magic_link_for_last_submission
+        REWORKED (this revision) from a single-best-sibling resolver into
+        a PER-SIBLING resolver. Given a phone number alone:
+
+          1. Resolves every student (shared.auth.roster.
+             get_students_for_phone) on that phone.
+          2. For EACH student independently, resolves their own single
+             most recently updated submission (same scoping as before --
+             see _find_last_submission_for_student), classifies its
+             status, and -- if that student has a real submission at all
+             (status != "not_submitted") -- mints that student their OWN
+             magic link, with dest_id set to THEIR submission's name and
+             the URL carrying ?st_id=<their student_id>.
+          3. Returns a `links` list, one entry per student who has a
+             submission, each entry carrying that student's student_id,
+             student_name (Student.name1, from the roster row --
+             shared.auth.roster.get_students_for_phone already selects
+             this column, so no extra query is needed), status, and the
+             usual magic_link / magic_link_url / dest_type / dest_id /
+             expires_in fields.
+          4. Also returns `mode`:
+               - "single"   -- exactly one student on this phone at all
+                               (no siblings -- the common case).
+               - "siblings" -- more than one student on this phone.
+               - "none"     -- a phone with student(s) but NOT ONE of
+                               them has any submission yet (so `links`
+                               is empty).
+             `mode` exists specifically so the calling WhatsApp/Glific
+             flow can branch templates: a "single" phone gets a plain
+             one-button/one-link HSM template; a "siblings" phone gets a
+             template listing one named link per sibling (e.g. "Tap for
+             Aarav's feedback" / "Tap for Priya's feedback"), so the
+             right student can self-select by name instead of the
+             system guessing which sibling a single link was "really"
+             for. This REPLACES the previous revision's "pick whichever
+             sibling has the single freshest submission across the
+             whole phone" behavior entirely -- that silently dropped
+             every other sibling's feedback-ready notification, which is
+             exactly wrong once a phone has more than one student with
+             real, independent feedback to collect.
+
+        WHY st_id IS A QUERY PARAM, NOT PART OF THE SIGNED TOKEN: see
+        _append_student_id_param's own docstring. In short, it is purely
+        an unsigned routing/display hint layered on top of an otherwise
+        completely unchanged, Worker-verified magic link token -- it
+        carries no authority and the Worker's own verifyMagicLinkV2 (and
+        this module's own create_magic_link_v2) are completely unaware
+        of it and unaffected by it. A link minted with or without
+        st_id -- and a link with or without a trailing query string at
+        all -- is handled identically once it reaches
+        shared.auth.magic_link.create_magic_link_v2 / the Worker's own
+        verification: st_id, when present, is only ever read by
+        whatever the student's own frontend does with the URL *before*
+        it POSTs the bare token onward (and by a human glancing at the
+        link, or a message-composition step that wants to show the
+        right name next to the right button). This module's endpoints
+        are therefore "robust to accept both" shapes of link by
+        construction: a bare link and an st_id-bearing link differ only
+        in an unsigned, purely additive query string that nothing on
+        the verification path even looks at.
+
+        MINTING HAS NO SIDE EFFECTS ON ENROLLMENT STATE (unchanged from
+        the previous revision): this function still never flips any
+        ProgramEnrollment.stage. See the detailed reasoning preserved
+        below this list, carried over unchanged: minting a notification
+        link must stay a pure read, for exactly the same reasons as
+        before -- this is unaffected by the per-sibling rework above.
+
+        Minting a notification link is a pure read-plus-token-mint: it
+        tells an external system (a reminder job, WhatsApp) where to
+        point the student, but the student has not actually seen their
+        feedback yet just because a link was minted -- they may not even
+        open it. Flipping "feedback_viewed" from here meant a reminder
+        job calling this function could silently mark feedback as viewed,
+        and -- via the deferred-completion mechanism in
+        shared.profile.sync (_promote_deferred_units_to_completed) --
+        contribute to completing a unit and advancing the student's
+        course, purely as a side effect of a notification being
+        dispatched, with the student never having opened the app.
+
+        "Feedback viewed" (and the unit-completion/course-advance that is
+        now gated on it, as of the corresponding change in
+        shared.profile.sync) must be driven exclusively by the student
+        actually syncing with the app after their feedback is ready --
+        i.e. a real /progress/sync or /progress/last_submission call that
+        resolves and delivers a last_submission block. This function
+        mints links and reports status only; it never mutates
+        ProgramEnrollment.stage, and therefore can never itself trigger
+        unit completion or course advancement.
 
 Auth: like student_handling.py, both endpoints here are plain
 @frappe.whitelist() methods relying on standard Frappe API key/secret auth
@@ -55,10 +126,10 @@ Auth: like student_handling.py, both endpoints here are plain
 and requires a full authenticated Frappe session. Create a dedicated
 Frappe User for whatever internal caller needs this (a reminder job, Apps
 Script, etc.) and grant it read permission on Student/ProgramEnrollment/
-Submission -- no write permission is needed by this file, since
-mint_magic_link_for_last_submission's one write (the feedback_viewed
-stage flip) goes through frappe.db.set_value with
-ignore_permissions=True), exactly like the sync-path helper it mirrors.
+Submission. Neither endpoint in this file performs any write to
+ProgramEnrollment or Submission at all -- only plain Student/
+ProgramEnrollment/Submission read permission is needed by either
+endpoint.
 
 Both endpoints accept and return plain JSON-serializable data only, and
 never leak Shared Settings secrets or raw exceptions back to the caller --
@@ -73,6 +144,7 @@ from __future__ import annotations
 
 import os
 import sys
+import urllib.parse
 
 # Bootstrap identical to tap_lms/tap_app/api/__init__.py's own: this file
 # lives at tap_lms/shared/internal/magic_link.py, so three dirname() calls
@@ -119,13 +191,82 @@ _VALID_DEST_TYPES = ("home", "feedback", "submit", "later", "gallery")
 _IN_PROGRESS_STATUSES = ("Pending", "Processing")
 
 
-def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int | None) -> dict:
+def _append_student_id_param(url: str, student_id: str | None) -> str:
+    """Appends `st_id=<student_id>` to a minted magic_link_url, when a
+    student_id is given. This is a PURE URL-string convenience, entirely
+    separate from the signed V2 token itself
+    (shared.auth.magic_link.create_magic_link_v2): the token's own wire
+    format -- and therefore everything the Worker's verifyMagicLinkV2
+    checks and trusts -- is completely unaffected. st_id never enters the
+    HMAC-signed body, so it can never be used by the Worker (or anything
+    else) as an authenticated claim about which student the link is
+    for -- it is exactly as trustworthy as any other un-signed query
+    string parameter a client could tack on by hand, i.e. a hint, not a
+    credential. Whatever consumes the link (a frontend reading its own
+    URL, a human reading a WhatsApp message) MUST independently verify
+    student ownership the normal way (e.g. the existing
+    roster.student_belongs_to_phone check) before trusting st_id for
+    anything beyond "which sibling to visually pre-select or greet by
+    name" -- never as an auth decision by itself.
+
+    WHY THIS EXISTS: shared.auth.roster.get_students_for_phone means one
+    phone can resolve to more than one Student (siblings). A bare
+    phone-scoped link (https://.../<token>) says "log this phone in" but
+    says nothing about which sibling a *specific* notification (e.g.
+    "your feedback is ready") was actually about until the token is
+    redeemed and a profile is picked. Appending ?st_id=<student_id> makes
+    that link self-describing for any outside consumer that wants to
+    show or route on it immediately -- e.g. a frontend deep-link handler
+    that pre-selects the right sibling's profile instead of always
+    showing the picker, or a WhatsApp HSM template offering one
+    distinctly-named link per sibling (see
+    mint_magic_link_for_last_submission's own docstring) -- without
+    changing what redeeming the token itself does or verifies.
+
+    Uses urllib.parse so this is correct regardless of whether base_url
+    already ends in a path, a trailing slash, or (in the future) its own
+    query string -- never hand-rolled string concatenation that could
+    silently produce `...token?foo=bar?st_id=...` or similar.
+
+    Returns url UNCHANGED if student_id is falsy (None or empty string)
+    -- a caller that doesn't know/have a specific student_id gets exactly
+    the same bare-link URL shape as before st_id existed at all, byte for
+    byte. This is also exactly what "robust to accept both" means on the
+    minting side: this one function is the single place that decides
+    whether a link carries st_id or not, and either shape it produces is
+    a completely ordinary, fully valid magic link URL to every downstream
+    consumer.
+    """
+    if not student_id:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    query_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    query_pairs.append(("st_id", student_id))
+    new_query = urllib.parse.urlencode(query_pairs)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
+    )
+
+
+def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int | None,
+                student_id: str | None = None) -> dict:
     """Shared minting core used by both endpoints below -- builds the
     V2 token (shared.auth.magic_link.create_magic_link_v2) and the full,
     shareable URL (Shared Settings.magic_link_base_url +
     token, with no separator inserted -- see
     get_magic_link_base_url's own docstring for why the stored base URL
     must already end in whatever the receiving endpoint expects).
+
+    Accepts an optional student_id, used ONLY to append an unsigned
+    ?st_id=<student_id> query parameter onto the returned magic_link_url
+    via _append_student_id_param (see that function's own docstring for
+    the full why/how). The bare `magic_link` token field returned below
+    is completely unaffected -- it is still exactly the token
+    create_magic_link_v2 produced, nothing appended, so anything that
+    only ever consumed the bare token (rather than the convenience URL)
+    keeps working identically. student_id plays no role whatsoever in
+    token construction itself; create_magic_link_v2 is called exactly as
+    before.
 
     Raises InvalidInput (mapped by each endpoint's own try/except, see
     below) if dest_type is invalid, if a required dest_id is missing, or
@@ -148,7 +289,7 @@ def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int
 
     link = create_magic_link_v2(secret, phone, dest_type, dest_id, ttl)
     base_url = get_magic_link_base_url()
-    magic_link_url = f"{base_url}{link}"
+    magic_link_url = _append_student_id_param(f"{base_url}{link}", student_id)
 
     return {
         "magic_link": link,
@@ -161,11 +302,21 @@ def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int
 
 @frappe.whitelist()
 def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = None,
-                     ttl_seconds: int | None = None):
+                     ttl_seconds: int | None = None, student_id: str | None = None):
     """Mints a V2 magic link (shared.auth.magic_link.create_magic_link_v2)
     for a given phone and dest_type, and returns it both as the bare token
     (`magic_link`, for any caller that only needs the token itself) and as
     a full, shareable URL (`magic_link_url`).
+
+    Accepts an optional student_id. When given (e.g. this is known to be
+    a link for one particular sibling on a shared phone), it is appended
+    to magic_link_url as ?st_id=<student_id> -- see
+    _append_student_id_param for exactly how/why. This is purely additive
+    and optional: every existing caller that doesn't pass student_id gets
+    the exact same magic_link_url shape as before. It changes nothing
+    about the token itself or about verification -- the Worker's
+    verifyMagicLinkV2 continues to see and check only the original V2
+    wire format, with no awareness that st_id even exists.
 
     MOVED from tap_lms.tap_app.api.auth.mint_magic_link verbatim (same
     signature, same behavior, same return shape) -- this is an internal/
@@ -174,6 +325,9 @@ def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = N
     business under tap_app/api/*.py, which is reserved for Worker-facing
     routes guarded by tap_app_method's full-session auth. It now relies on
     plain Frappe API key/secret auth instead (see module docstring).
+
+    This endpoint performs no writes to any doctype at all -- it only
+    reads Shared Settings (via the accessors it calls) and mints a token.
 
     Standing considerations, carried over unchanged from the original:
 
@@ -208,7 +362,7 @@ def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = N
     Shared Settings field has never been configured.
     """
     try:
-        return {"ok": True, **_mint_link(phone, dest_type, dest_id, ttl_seconds)}
+        return {"ok": True, **_mint_link(phone, dest_type, dest_id, ttl_seconds, student_id)}
     except SharedError as e:
         frappe.log_error(title="mint_magic_link failed", message=f"phone={phone} dest_type={dest_type} error={e}")
         return {"ok": False, "error_code": e.code, "error": e.message}
@@ -216,7 +370,7 @@ def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = N
 
 def _classify_submission_status(sub: dict | None) -> str:
     """Classifies a submission row dict (as returned by
-    _find_last_submission_row's own query shape -- needs at least
+    _find_last_submission_for_student's own query shape -- needs at least
     `status` and `result_status`) into one of:
 
       - "not_submitted": sub is None -- no submission exists at all for
@@ -256,7 +410,7 @@ def _classify_submission_status(sub: dict | None) -> str:
     return "pending"
 
 
-def _find_last_submission_for_student(student_id: str) -> dict | None:
+def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None]:
     """Resolves (student's active ProgramEnrollment, that enrollment's own
     most recently modified Submission row), reusing the exact same
     scoping shared.profile.sync._find_last_submission_row already uses
@@ -276,6 +430,16 @@ def _find_last_submission_for_student(student_id: str) -> dict | None:
     student with an active enrollment but no submissions at all returns
     (pe_name, None) -- NOT an error; that is exactly the "not_submitted"
     case _classify_submission_status handles.
+
+    Raises SharedError (StudentNotFound, via get_active_program_enrollment_name)
+    if this student has no active enrollment at all -- the caller
+    (mint_magic_link_for_last_submission) treats that as "skip this
+    sibling" rather than aborting the whole phone's resolution, exactly
+    as before this revision.
+
+    PURELY A READ -- performs no write of any kind, and is never paired
+    with one in this file (see module docstring: minting a link is read
+    only).
     """
     pe_name = get_active_program_enrollment_name(student_id)
 
@@ -323,170 +487,189 @@ def _resolve_assignment_name(sub: dict) -> str | None:
     return frappe.db.get_value("Assignment", assignment_name_field, "assignment_name")
 
 
-def _mark_feedback_viewed_if_pending(program_enrollment_name: str) -> None:
-    """Mirrors shared.profile.sync._mark_feedback_viewed_if_pending's
-    exact side effect (flip stage "feedback_tobe_viewed" ->
-    "feedback_viewed"), but via a direct frappe.db.set_value rather than
-    loading and saving the full ProgramEnrollment document -- this
-    endpoint has no other reason to load the doc at all, so a targeted
-    single-field update is both cheaper and avoids any risk of this
-    read-mostly, internal-auth endpoint accidentally re-saving (and thus
-    re-validating/re-triggering doc-events for) the whole enrollment
-    document for an unrelated reason.
-
-    Guarded with a WHERE stage = 'feedback_tobe_viewed' clause so this is
-    a safe no-op if the stage has already moved on (e.g. a concurrent
-    sync call already flipped it) -- never overwrites a stage value this
-    function doesn't recognize as the specific "pending view" state.
-    """
-    frappe.db.sql(
-        """
-        UPDATE "tabProgramEnrollment"
-           SET stage = 'feedback_viewed', modified = NOW()
-         WHERE name = %(enrollment)s AND stage = 'feedback_tobe_viewed'
-        """,
-        {"enrollment": program_enrollment_name},
-    )
-    frappe.db.commit()
-
-
 @frappe.whitelist()
 def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                                          ttl_seconds: int | None = None):
-    """Given a phone number alone, resolves the single most recently
-    updated submission across every student (sibling) on that phone,
-    reports its status, marks the owning enrollment's feedback stage
-    viewed (exactly as a real /progress/sync or /progress/last_submission
-    call already would -- see
-    shared.profile.sync._mark_feedback_viewed_if_pending), and mints a
-    magic link pointing at that submission.
+    """Given a phone number alone, resolves EVERY student (sibling) on
+    that phone, and -- for each one that actually has a submission --
+    mints that student their OWN magic link pointing at their own most
+    recent submission. See the module docstring's own, fuller
+    description of this revision's per-sibling shape and the `mode`
+    field's purpose (branching WhatsApp/Glific HSM templates: one plain
+    link for a single-student phone, one named link per sibling for a
+    multi-student phone).
 
-    MULTIPLE STUDENTS ON ONE PHONE: shared.auth.roster.get_students_for_phone
-    can return more than one Student for a shared household phone. This
-    function resolves a (ProgramEnrollment, Submission-or-None) pair for
-    EVERY student on the phone (skipping a student with no active
-    enrollment at all, same StudentNotFound-tolerant behavior
-    tap_app/api/auth.py::redeem_magic_link already uses for its own
-    per-sibling roster build), then picks whichever one has the single
-    most recently modified real Submission row across all of them. If NO
-    student on the phone has ever submitted anything, "not_submitted" is
-    reported and no particular student/enrollment is implicated in the
-    minted link's dest_id (dest_id is then omit-able -- see below).
+    THIS FUNCTION NEVER MUTATES ProgramEnrollment OR Submission: it
+    performs no write of any kind (see module docstring,
+    "MINTING HAS NO SIDE EFFECTS ON ENROLLMENT STATE"). Minting a
+    notification link must be indistinguishable, from every enrollment's
+    point of view, from simply reading its current state -- a student may
+    never open any of these links, so nothing about anyone's progress can
+    be allowed to change just because a reminder was dispatched. The
+    exclusive trigger for "feedback_viewed" (and the unit-completion/
+    course-advance gated on it) remains a real /progress/sync or
+    /progress/last_submission call -- see
+    shared.profile.sync._deliver_feedback_and_promote.
+
+    PER-SIBLING RESOLUTION: shared.auth.roster.get_students_for_phone can
+    return more than one Student for a shared household phone -- each row
+    already carries both `name` (the ST######## id) and `name1` (the
+    student's display name), with no extra query needed for either. For
+    EVERY student on the phone, this function independently:
+      - Resolves that student's own (ProgramEnrollment, Submission) pair
+        (_find_last_submission_for_student), skipping a student with no
+        active enrollment at all entirely (same StudentNotFound-tolerant
+        behavior tap_app/api/auth.py::redeem_magic_link already uses for
+        its own per-sibling roster build) -- that sibling contributes
+        nothing to `links` and is not counted as "not_submitted" either,
+        since they are not meaningfully part of this program run at all.
+      - Classifies that submission's status
+        (_classify_submission_status): "valid" / "invalid" / "pending" /
+        "not_submitted".
+      - If and only if a real submission exists (status is NOT
+        "not_submitted"), mints THAT sibling their own magic link, with
+        dest_id set to their submission's own name and the URL carrying
+        ?st_id=<their student_id> (_append_student_id_param via
+        _mint_link). A sibling with status "not_submitted" (no
+        submission yet at all) gets NO link minted and NO entry in
+        `links` -- there is nothing submission-specific to point them at,
+        and (per the rest of this function's docstring) this endpoint no
+        longer silently substitutes a generic "home" link on a sibling's
+        behalf; the caller decides what to do with a sibling who isn't in
+        `links` at all (e.g. simply omit that name from the HSM
+        template's set of buttons).
 
     STATUS VALUES: see _classify_submission_status's own docstring --
-    one of "valid", "invalid", "pending", "not_submitted".
+    one of "valid", "invalid", "pending", "not_submitted". Each entry in
+    `links` always has a status other than "not_submitted", by
+    construction (see above).
 
-    MAGIC LINK: minted with dest_type as given (default "feedback") and
-    dest_id set to the resolved submission's own name, so the link, once
-    redeemed by the Worker, can be resolved directly to that submission's
-    feedback view. If status is "not_submitted" (no submission exists at
-    all across every student on the phone), there is no submission name
-    to scope the link to -- in that case this function mints a "home"
-    dest_type link instead (regardless of the dest_type argument),
-    since a feedback/submit link requires a real dest_id
-    (shared.config.secrets_cache / the dest_type validation in
-    _mint_link both require one) and there is nothing
-    submission-specific yet to point at.
+    MODE: a single top-level `mode` field, computed from how many
+    students exist on the phone AT ALL (regardless of submission status):
+      - "single"   -- exactly one Student row for this phone.
+      - "siblings" -- more than one Student row for this phone.
+      - "none"     -- special case: there ARE student(s) on this phone,
+                      but not one of them has a submission yet, so
+                      `links` is empty regardless of sibling count. This
+                      lets the caller distinguish "nobody has anything to
+                      show yet" (send no reminder at all, or a different,
+                      non-feedback template) from "single"/"siblings"
+                      (there is at least one real link to send).
+    `mode` is independent of, and computed before, `links` being
+    possibly empty -- see the worked examples below.
 
-    FEEDBACK-VIEWED SIDE EFFECT: only applied to the one enrollment whose
-    submission was actually selected (the most recent one across all
-    siblings) -- not to every sibling's enrollment indiscriminately. This
-    mirrors sync.py's own behavior, which only ever touches the one
-    enrollment it is actively resolving a payload for.
+    MAGIC LINKS: each minted with dest_type as given (default "feedback")
+    and dest_id set to that sibling's own resolved submission name, so
+    each link, once redeemed by the Worker, resolves directly to that
+    specific submission's feedback view. There is no more phone-wide
+    "home" fallback link minted by this function at all (the previous
+    revision minted one when no submission existed anywhere on the
+    phone) -- a phone with `mode: "none"` gets `links: []` and nothing
+    else to send.
 
     Returns on success:
         {
             "ok": True,
-            "status": "valid" | "invalid" | "pending" | "not_submitted",
-            "student_id": "ST00000123" or null (null only for
-                "not_submitted" when truly no student on the phone has an
-                active enrollment at all),
-            "submission_name": "<Assignment.assignment_name>" or null
-                (null for "not_submitted", or if the submission has no
-                resolvable assignment reference) -- e.g.
-                "Introduction to animation world". This is the clean,
-                human-readable assignment display name, resolved from the
-                Assignment doctype's own assignment_name field (see
-                _resolve_assignment_name) -- it never carries a trailing
-                "-<number>" suffix, since that suffix only ever exists in
-                the Assignment document's own autoname, not in its
-                assignment_name field.
-            "magic_link": "...",
-            "magic_link_url": "...",
-            "dest_type": "feedback" | "home",
-            "dest_id": "<tabSubmission.name -- the real Submission
-                document name, NOT the same as submission_name above>" or
-                null,
-            "expires_in": <seconds>,
+            "mode": "single" | "siblings" | "none",
+            "links": [
+                {
+                    "student_id": "ST00000123",
+                    "student_name": "<Student.name1, e.g. 'Aarav Shah'>",
+                    "status": "valid" | "invalid" | "pending",
+                    "submission_name": "<Assignment.assignment_name>" or
+                        null (null only if the submission has no
+                        resolvable assignment reference -- see
+                        _resolve_assignment_name). This is the clean,
+                        human-readable assignment display name -- it
+                        never carries a trailing "-<number>" suffix,
+                        since that suffix only ever lives in the
+                        Assignment document's own autoname, never in its
+                        assignment_name field.
+                    "magic_link": "...",
+                    "magic_link_url": "...?st_id=ST00000123" -- always
+                        carries this sibling's own st_id, since
+                        student_id is always known for every entry in
+                        this list (see _append_student_id_param).
+                    "dest_type": "feedback" (or whatever dest_type was
+                        passed in),
+                    "dest_id": "<tabSubmission.name for THIS sibling's
+                        own submission -- NOT the same as
+                        submission_name above>",
+                    "expires_in": <seconds>,
+                },
+                ... one entry per sibling with a real submission ...
+            ],
         }
     or {"ok": False, "error_code": ..., "error": ...} if no student at
-    all exists for this phone, or if minting itself fails (e.g.
-    unconfigured magic_link_shared_secret / magic_link_base_url).
+    all exists for this phone, or if minting fails for any sibling (e.g.
+    unconfigured magic_link_shared_secret / magic_link_base_url -- this
+    is a Shared Settings-level misconfiguration affecting every sibling
+    identically, so the first failure aborts the whole call rather than
+    returning a partial `links` list).
+
+    WORKED EXAMPLES:
+      - One student, submission graded:        mode="single",   links has 1 entry.
+      - One student, nothing submitted yet:     mode="single",   links=[].
+      - Two siblings, both have submissions:    mode="siblings", links has 2 entries.
+      - Two siblings, only one has submitted:   mode="siblings", links has 1 entry
+                                                 (the other sibling is simply absent
+                                                 from `links`, not represented by any
+                                                 placeholder).
+      - Two siblings, neither has submitted:    mode="siblings", links=[].
     """
     try:
         students = get_students_for_phone(phone)
         if not students:
             raise InvalidInput("no student found for this phone", error_code="no_student_for_phone")
 
-        best_student_id = None
-        best_pe_name = None
-        best_submission = None
+        mode = "single" if len(students) == 1 else "siblings"
+        links: list[dict] = []
 
         for s in students:
             student_id = s["name"]
+            student_name = s.get("name1")
+
             try:
-                pe_name, submission = _find_last_submission_for_student(student_id)
+                _pe_name, submission = _find_last_submission_for_student(student_id)
             except SharedError:
                 # No active enrollment at all for this sibling -- same
                 # tolerance tap_app/api/auth.py::redeem_magic_link already
                 # applies per-sibling; one sibling's missing enrollment
-                # must never abort resolution for the others.
+                # must never abort resolution for the others, and this
+                # sibling simply contributes no entry to `links`.
                 continue
 
-            if submission is None:
+            status = _classify_submission_status(submission)
+            if status == "not_submitted":
+                # Nothing submission-specific to point this sibling at --
+                # no link minted, no entry added. See docstring: this
+                # function no longer substitutes a generic "home" link
+                # on a sibling's behalf.
                 continue
 
-            current_modified = submission.get("modified") or submission.get("created_at")
-            best_modified = (
-                (best_submission.get("modified") or best_submission.get("created_at"))
-                if best_submission else None
-            )
-            if best_submission is None or (current_modified and (not best_modified or current_modified > best_modified)):
-                best_student_id = student_id
-                best_pe_name = pe_name
-                best_submission = submission
+            link_result = _mint_link(phone, dest_type, submission["name"], ttl_seconds, student_id)
 
-        status = _classify_submission_status(best_submission)
+            links.append({
+                "student_id": student_id,
+                "student_name": student_name,
+                "status": status,
+                "submission_name": _resolve_assignment_name(submission),
+                **link_result,
+            })
 
-        if best_submission is not None:
-            _mark_feedback_viewed_if_pending(best_pe_name)
-            mint_dest_type = dest_type
-            dest_id = best_submission["name"]
-        else:
-            # Nothing to scope a feedback/submit link to -- fall back to a
-            # plain "home" link rather than raising, since "not_submitted"
-            # is a legitimate, expected status for this endpoint to
-            # report, not an error condition.
-            mint_dest_type = "home"
-            dest_id = None
+        if not links:
+            mode = "none" if mode == "single" else mode
+            # Note: for a true single-student phone with nothing
+            # submitted, mode becomes "none" per the docstring's worked
+            # examples. For a multi-sibling phone where nobody has
+            # submitted, mode stays "siblings" with links=[] -- the
+            # caller can tell "nobody to notify" either way by checking
+            # `links` directly, but `mode` additionally preserves whether
+            # this was ever a multi-sibling phone at all, which the
+            # calling Glific flow may still want for its own branching
+            # (e.g. logging) even when there is nothing to send today.
 
-        link_result = _mint_link(phone, mint_dest_type, dest_id, ttl_seconds)
-
-        return {
-            "ok": True,
-            "status": status,
-            "student_id": best_student_id,
-            # The clean, human-readable Assignment.assignment_name this
-            # submission is for (e.g. "Introduction to animation world")
-            # -- resolved via _resolve_assignment_name, which reads the
-            # Assignment doctype's own assignment_name field directly, so
-            # it never carries the "-62633" style numeric suffix that only
-            # ever lives in the Assignment DOCUMENT NAME (its autoname),
-            # never in assignment_name itself. None if the submission has
-            # no resolvable assignment reference at all.
-            "submission_name": _resolve_assignment_name(best_submission) if best_submission else None,
-            **link_result,
-        }
+        return {"ok": True, "mode": mode, "links": links}
     except SharedError as e:
         frappe.log_error(
             title="mint_magic_link_for_last_submission failed",
