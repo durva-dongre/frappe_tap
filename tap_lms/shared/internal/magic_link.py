@@ -30,45 +30,38 @@ TapApp Worker request path. It exposes two whitelisted endpoints:
         see _append_student_id_param below.
 
   - mint_magic_link_for_last_submission
-        REWORKED (this revision) from a single-best-sibling resolver into
-        a PER-SIBLING resolver. Given a phone number alone:
+        Given a phone number alone, resolves EVERY student (sibling) on
+        that phone (shared.auth.roster.get_students_for_phone), and --
+        for each one that actually has a submission -- mints that
+        student their OWN magic link pointing at their own most recent
+        submission. Returns a `links` list (one entry per sibling with a
+        real submission) plus a top-level `mode` field
+        ("single"/"siblings"/"none") so the calling WhatsApp/Glific flow
+        can branch HSM templates: a single-student phone gets one plain
+        link, a multi-sibling phone gets one named link per sibling
+        (e.g. "Tap for Aarav's feedback" / "Tap for Priya's feedback"),
+        so the right student can self-select by name instead of the
+        system guessing which sibling a single link was "really" for.
 
-          1. Resolves every student (shared.auth.roster.
-             get_students_for_phone) on that phone.
-          2. For EACH student independently, resolves their own single
-             most recently updated submission (same scoping as before --
-             see _find_last_submission_for_student), classifies its
-             status, and -- if that student has a real submission at all
-             (status != "not_submitted") -- mints that student their OWN
-             magic link, with dest_id set to THEIR submission's name and
-             the URL carrying ?st_id=<their student_id>.
-          3. Returns a `links` list, one entry per student who has a
-             submission, each entry carrying that student's student_id,
-             student_name (Student.name1, from the roster row --
-             shared.auth.roster.get_students_for_phone already selects
-             this column, so no extra query is needed), status, and the
-             usual magic_link / magic_link_url / dest_type / dest_id /
-             expires_in fields.
-          4. Also returns `mode`:
-               - "single"   -- exactly one student on this phone at all
-                               (no siblings -- the common case).
-               - "siblings" -- more than one student on this phone.
-               - "none"     -- a phone with student(s) but NOT ONE of
-                               them has any submission yet (so `links`
-                               is empty).
-             `mode` exists specifically so the calling WhatsApp/Glific
-             flow can branch templates: a "single" phone gets a plain
-             one-button/one-link HSM template; a "siblings" phone gets a
-             template listing one named link per sibling (e.g. "Tap for
-             Aarav's feedback" / "Tap for Priya's feedback"), so the
-             right student can self-select by name instead of the
-             system guessing which sibling a single link was "really"
-             for. This REPLACES the previous revision's "pick whichever
-             sibling has the single freshest submission across the
-             whole phone" behavior entirely -- that silently dropped
-             every other sibling's feedback-ready notification, which is
-             exactly wrong once a phone has more than one student with
-             real, independent feedback to collect.
+        VALID/INVALID CLASSIFICATION (this revision): status
+        classification now reads Submission.submission_validity (a
+        plain Data field -- tap_lms/tap_lms/doctype/submission/
+        submission.json -- with NO fixed Select options, so existing
+        rows are free text and inconsistently cased in practice:
+        "Valid", "valid", "Invalid", "invalid" all occur in the data).
+        _classify_submission_status compares it case-insensitively
+        (.strip().lower()) against "valid" / "invalid". This endpoint no
+        longer looks at Submission.result_status or
+        shared.submission.status.is_submission_complete AT ALL for this
+        decision -- result_status is a separate, independent "overall
+        feedback analysis result" signal (per its own field
+        label/description) that used to double as the valid/invalid
+        source here; submission_validity is now the sole signal for
+        that distinction. See _classify_submission_status's own
+        docstring for the full classification table, including what
+        happens when submission_validity is blank or some other
+        unexpected free-text value (falls through to "pending" rather
+        than guessing).
 
         WHY st_id IS A QUERY PARAM, NOT PART OF THE SIGNED TOKEN: see
         _append_student_id_param's own docstring. In short, it is purely
@@ -90,12 +83,14 @@ TapApp Worker request path. It exposes two whitelisted endpoints:
         in an unsigned, purely additive query string that nothing on
         the verification path even looks at.
 
-        MINTING HAS NO SIDE EFFECTS ON ENROLLMENT STATE (unchanged from
-        the previous revision): this function still never flips any
-        ProgramEnrollment.stage. See the detailed reasoning preserved
-        below this list, carried over unchanged: minting a notification
-        link must stay a pure read, for exactly the same reasons as
-        before -- this is unaffected by the per-sibling rework above.
+        MINTING HAS NO SIDE EFFECTS ON ENROLLMENT STATE: this function
+        never flips any ProgramEnrollment.stage. It used to also flip
+        the owning enrollment's stage from "feedback_tobe_viewed" to
+        "feedback_viewed" as part of resolving the submission to link
+        to (the same side effect
+        shared.profile.sync._mark_feedback_viewed_if_pending performs
+        on a real sync/last_submission read) -- that write has been
+        REMOVED and must never be reintroduced here.
 
         Minting a notification link is a pure read-plus-token-mint: it
         tells an external system (a reminder job, WhatsApp) where to
@@ -181,13 +176,11 @@ from shared.config.secrets_cache import (
 )
 from shared.enrollment.active_batch import get_active_program_enrollment_name
 from shared.errors import InvalidInput, SharedError
-from shared.submission.status import is_submission_complete
 
 _VALID_DEST_TYPES = ("home", "feedback", "submit", "later", "gallery")
 
 # Submission.status values that mean "still being worked on" -- see
-# tap_lms/tap_lms/doctype/submission/submission.json's own Select options
-# and shared/submission/status.py's SUBMISSION_STATUS_OPTIONS.
+# tap_lms/tap_lms/doctype/submission/submission.json's own Select options.
 _IN_PROGRESS_STATUSES = ("Pending", "Processing")
 
 
@@ -371,25 +364,41 @@ def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = N
 def _classify_submission_status(sub: dict | None) -> str:
     """Classifies a submission row dict (as returned by
     _find_last_submission_for_student's own query shape -- needs at least
-    `status` and `result_status`) into one of:
+    `status` and `submission_validity`) into one of:
 
       - "not_submitted": sub is None -- no submission exists at all for
         this student's active enrollment.
       - "pending": sub.status is "Pending" or "Processing" -- still being
-        worked on (upload, grading, or review in flight).
-      - "valid": sub.status == "Completed" and
-        shared.submission.status.is_submission_complete(result_status) is
-        True (i.e. result_status is "Success - Original" or
-        "Success - Flagged" -- both count as a genuine, scored
-        submission; see that module's own docstring for why a flagged
-        submission is still "valid" here even though it is not
-        reward-eligible).
-      - "invalid": sub.status == "Completed" with result_status "Failed",
-        or sub.status == "Failed" outright.
+        worked on (upload, grading, or review in flight) -- OR
+        sub.status is "Completed" but submission_validity doesn't
+        case-insensitively match either "valid" or "invalid" (blank,
+        unset, or some other unexpected free-text value -- see below).
+      - "valid": sub.status == "Completed" and sub.submission_validity,
+        normalized via .strip().lower(), equals "valid".
+      - "invalid": sub.status == "Completed" and sub.submission_validity
+        normalized the same way equals "invalid" -- OR sub.status ==
+        "Failed" outright, regardless of submission_validity's value.
 
-    Any other combination (e.g. status == "Completed" with
-    result_status == "Pending", which should not occur in practice) falls
-    through to "pending" rather than raising -- a transient/unexpected
+    submission_validity (tap_lms/tap_lms/doctype/submission/
+    submission.json) is a plain Data field with NO fixed Select
+    options, so existing rows are free text and inconsistently cased in
+    practice ("Valid", "valid", "Invalid", "invalid" all occur) -- this
+    function normalizes with .strip().lower() before comparing, rather
+    than an exact string match, specifically to tolerate that.
+
+    This DELIBERATELY does not look at Submission.result_status or
+    shared.submission.status.is_submission_complete at all for the
+    valid/invalid decision -- submission_validity is the sole signal for
+    that distinction here. result_status remains a real, independently
+    populated field on Submission (an "overall feedback analysis result"
+    signal, per its own label/description); it's just not what this
+    function keys off of.
+
+    Any other combination not covered above -- most notably
+    submission_validity being blank/None or any string other than
+    "valid"/"invalid" on a Completed row, which the field's lack of
+    enforced Select options makes entirely possible -- falls through to
+    "pending" rather than raising or guessing: a transient or unexpected
     state is safer reported as "still in progress" than misreported as
     either a false "valid" or a false "invalid".
     """
@@ -397,16 +406,21 @@ def _classify_submission_status(sub: dict | None) -> str:
         return "not_submitted"
 
     status = sub.get("status")
-    result_status = sub.get("result_status")
 
     if status in _IN_PROGRESS_STATUSES:
         return "pending"
+
     if status == "Failed":
         return "invalid"
+
     if status == "Completed":
-        if is_submission_complete(result_status):
+        validity = str(sub.get("submission_validity") or "").strip().lower()
+        if validity == "valid":
             return "valid"
-        return "invalid"
+        if validity == "invalid":
+            return "invalid"
+        return "pending"
+
     return "pending"
 
 
@@ -426,6 +440,11 @@ def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None
     to report "what is your last submission's status right now," not
     "has anything changed since you last checked."
 
+    Selects submission_validity (not result_status) alongside status,
+    since _classify_submission_status now keys the valid/invalid
+    distinction off submission_validity -- see that function's own
+    docstring for why.
+
     Returns (program_enrollment_name, submission_row_dict_or_None). A
     student with an active enrollment but no submissions at all returns
     (pe_name, None) -- NOT an error; that is exactly the "not_submitted"
@@ -434,8 +453,7 @@ def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None
     Raises SharedError (StudentNotFound, via get_active_program_enrollment_name)
     if this student has no active enrollment at all -- the caller
     (mint_magic_link_for_last_submission) treats that as "skip this
-    sibling" rather than aborting the whole phone's resolution, exactly
-    as before this revision.
+    sibling" rather than aborting the whole phone's resolution.
 
     PURELY A READ -- performs no write of any kind, and is never paired
     with one in this file (see module docstring: minting a link is read
@@ -446,7 +464,7 @@ def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None
     rows = frappe.get_all(
         "Submission",
         filters={"program_enrollment": pe_name},
-        fields=["name", "status", "result_status", "modified", "created_at",
+        fields=["name", "status", "submission_validity", "modified", "created_at",
                 "assign_id", "assignment_id_link"],
         order_by="modified desc, created_at desc",
         limit_page_length=1,
@@ -493,11 +511,7 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
     """Given a phone number alone, resolves EVERY student (sibling) on
     that phone, and -- for each one that actually has a submission --
     mints that student their OWN magic link pointing at their own most
-    recent submission. See the module docstring's own, fuller
-    description of this revision's per-sibling shape and the `mode`
-    field's purpose (branching WhatsApp/Glific HSM templates: one plain
-    link for a single-student phone, one named link per sibling for a
-    multi-student phone).
+    recent submission.
 
     THIS FUNCTION NEVER MUTATES ProgramEnrollment OR Submission: it
     performs no write of any kind (see module docstring,
@@ -525,7 +539,8 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         since they are not meaningfully part of this program run at all.
       - Classifies that submission's status
         (_classify_submission_status): "valid" / "invalid" / "pending" /
-        "not_submitted".
+        "not_submitted" -- see that function's own docstring for the
+        submission_validity-based rule this now uses.
       - If and only if a real submission exists (status is NOT
         "not_submitted"), mints THAT sibling their own magic link, with
         dest_id set to their submission's own name and the URL carrying
@@ -533,11 +548,10 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         _mint_link). A sibling with status "not_submitted" (no
         submission yet at all) gets NO link minted and NO entry in
         `links` -- there is nothing submission-specific to point them at,
-        and (per the rest of this function's docstring) this endpoint no
-        longer silently substitutes a generic "home" link on a sibling's
-        behalf; the caller decides what to do with a sibling who isn't in
-        `links` at all (e.g. simply omit that name from the HSM
-        template's set of buttons).
+        and this endpoint does not substitute a generic "home" link on a
+        sibling's behalf; the caller decides what to do with a sibling
+        who isn't in `links` at all (e.g. simply omit that name from the
+        HSM template's set of buttons).
 
     STATUS VALUES: see _classify_submission_status's own docstring --
     one of "valid", "invalid", "pending", "not_submitted". Each entry in
@@ -548,24 +562,22 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
     students exist on the phone AT ALL (regardless of submission status):
       - "single"   -- exactly one Student row for this phone.
       - "siblings" -- more than one Student row for this phone.
-      - "none"     -- special case: there ARE student(s) on this phone,
-                      but not one of them has a submission yet, so
-                      `links` is empty regardless of sibling count. This
-                      lets the caller distinguish "nobody has anything to
-                      show yet" (send no reminder at all, or a different,
-                      non-feedback template) from "single"/"siblings"
-                      (there is at least one real link to send).
-    `mode` is independent of, and computed before, `links` being
-    possibly empty -- see the worked examples below.
+      - "none"     -- special case: this was a single-student phone, but
+                      that student has no submission yet, so `links` is
+                      empty. This lets the caller distinguish "nobody has
+                      anything to show yet" (send no reminder at all, or
+                      a different, non-feedback template) from
+                      "single"/"siblings" (there is at least one real
+                      link to send). A multi-sibling phone where nobody
+                      has submitted yet keeps mode="siblings" with
+                      links=[] -- see worked examples below.
 
     MAGIC LINKS: each minted with dest_type as given (default "feedback")
     and dest_id set to that sibling's own resolved submission name, so
     each link, once redeemed by the Worker, resolves directly to that
-    specific submission's feedback view. There is no more phone-wide
-    "home" fallback link minted by this function at all (the previous
-    revision minted one when no submission existed anywhere on the
-    phone) -- a phone with `mode: "none"` gets `links: []` and nothing
-    else to send.
+    specific submission's feedback view. There is no phone-wide "home"
+    fallback link minted by this function -- a phone with no links to
+    send gets `links: []` and nothing else.
 
     Returns on success:
         {
@@ -609,7 +621,7 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
 
     WORKED EXAMPLES:
       - One student, submission graded:        mode="single",   links has 1 entry.
-      - One student, nothing submitted yet:     mode="single",   links=[].
+      - One student, nothing submitted yet:     mode="none",     links=[].
       - Two siblings, both have submissions:    mode="siblings", links has 2 entries.
       - Two siblings, only one has submitted:   mode="siblings", links has 1 entry
                                                  (the other sibling is simply absent
@@ -642,9 +654,8 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
             status = _classify_submission_status(submission)
             if status == "not_submitted":
                 # Nothing submission-specific to point this sibling at --
-                # no link minted, no entry added. See docstring: this
-                # function no longer substitutes a generic "home" link
-                # on a sibling's behalf.
+                # no link minted, no entry added. This endpoint does not
+                # substitute a generic "home" link on a sibling's behalf.
                 continue
 
             link_result = _mint_link(phone, dest_type, submission["name"], ttl_seconds, student_id)
@@ -657,17 +668,14 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                 **link_result,
             })
 
-        if not links:
-            mode = "none" if mode == "single" else mode
-            # Note: for a true single-student phone with nothing
-            # submitted, mode becomes "none" per the docstring's worked
-            # examples. For a multi-sibling phone where nobody has
-            # submitted, mode stays "siblings" with links=[] -- the
-            # caller can tell "nobody to notify" either way by checking
-            # `links` directly, but `mode` additionally preserves whether
-            # this was ever a multi-sibling phone at all, which the
-            # calling Glific flow may still want for its own branching
-            # (e.g. logging) even when there is nothing to send today.
+        if not links and mode == "single":
+            # Only a true single-student phone with nothing submitted
+            # downgrades to "none" -- a multi-sibling phone where nobody
+            # has submitted yet keeps mode="siblings" with links=[], so
+            # the caller can still tell this was ever a multi-sibling
+            # phone (e.g. for its own logging/branching) even though
+            # there is nothing to send today.
+            mode = "none"
 
         return {"ok": True, "mode": mode, "links": links}
     except SharedError as e:
