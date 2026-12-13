@@ -9,13 +9,19 @@ and the Worker's gallery query binds it as-is into WHERE assignment_id = ?1 --
 so it must be byte-identical to whatever normalize_assignment_id_for_scope
 produced on the write side (the nightly sweep), or a space-containing
 assignment_id never matches any row even though matching rows exist.
+
+update_profile_fields (NEW) is the companion WRITE to this module's existing
+read-only get_profile_fields / get_profile_scope -- see that function's own
+docstring below for the full behavior. Same doctype (Student), same field
+names (name1, language) already read elsewhere in this file; no new fields
+were added anywhere.
 """
 
 from __future__ import annotations
 
 import frappe
 
-from shared.errors import StudentNotFound
+from shared.errors import StudentNotFound, InvalidInput
 from shared.submission.object_naming import normalize_assignment_id_for_scope
 
 
@@ -55,6 +61,66 @@ def get_profile_fields(student_id: str) -> dict:
         "district_name": district_name,
         "school_name": school_name,
     }
+
+
+def update_profile_fields(student_id: str, name1: str | None = None, language: str | None = None) -> dict:
+    """Edits a student's own display name (Student.name1) and/or language
+    (Student.language, a Link to TAP Language) in place. Companion write
+    to this module's existing read-only get_profile_fields /
+    get_profile_scope -- same doctype, same field names, no new ones.
+
+    Both parameters are optional and independent: a caller may send only
+    name1, only language, or both in one call. A parameter left as None
+    (not supplied at all) leaves that field completely untouched -- this
+    is a partial update, not a full-replace, matching every other
+    partial-write convention in this codebase (e.g.
+    shared.internal.student_handling._onboard_one_student's own
+    `if row.get("gender"): doc.gender = ...` style). Passing an empty
+    string explicitly IS a real value and is written as given (e.g. to
+    deliberately clear language) -- only an absent/None argument is
+    skipped.
+
+    language, when given, must resolve to an existing TAP Language
+    document name -- validated the same way
+    shared.internal.student_handling._resolve_link validates a Link
+    field from an onboarding row, via frappe.db.exists, raising
+    InvalidInput (not a bare frappe.throw) for a bad value, since this is
+    now a shared.* function and must raise through the SharedError
+    contract (see shared/errors.py's own module docstring) rather than
+    calling frappe.throw directly.
+
+    name1, when given, must be non-blank after stripping -- mirrors
+    _onboard_one_student's own `if not name1: frappe.throw(...)` guard
+    for the same field.
+
+    Returns the same shape get_profile_fields already returns (full,
+    freshly-read profile fields, including the resolved language_code and
+    the state/district/school display names) so a caller gets back
+    exactly what it would see on its next /app/profile read, with no
+    separate re-fetch needed. This also means a response here is
+    byte-for-byte comparable with get_profile's own wire response (see
+    tap_app/api/profile.py).
+    """
+    if not frappe.db.exists("Student", student_id):
+        raise StudentNotFound(f"Student {student_id} not found")
+
+    updates: dict = {}
+
+    if name1 is not None:
+        cleaned_name = name1.strip()
+        if not cleaned_name:
+            raise InvalidInput("name1 must not be blank")
+        updates["name1"] = cleaned_name
+
+    if language is not None:
+        if language and not frappe.db.exists("TAP Language", language):
+            raise InvalidInput(f"No TAP Language found with id '{language}'")
+        updates["language"] = language
+
+    if updates:
+        frappe.db.set_value("Student", student_id, updates, update_modified=True)
+
+    return get_profile_fields(student_id)
 
 
 def _resolve_assignment_id_for_unit(learning_unit: str) -> str | None:

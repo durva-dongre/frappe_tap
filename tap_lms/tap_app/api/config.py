@@ -26,9 +26,19 @@ other tap_app/api/*.py whitelisted method in this codebase. It is read-only
 and deployment-wide (not scoped to any one student), so there is nothing
 student-specific to authorize beyond "the caller can reach the Worker at
 all" -- the same posture mint_magic_link documents for itself in auth.py.
+
+get_languages (NEW) is a second, read-only, deployment-wide endpoint added
+alongside get_reward_config in this same module, for the exact same reason
+and with the exact same posture: it reports the currently configured TAP
+Language rows (a small, slow-changing reference table) so the Worker can
+cache them the same way worker/src/storage/rewardConfig.ts already caches
+get_reward_config's own response. It performs no writes and adds no new
+doctype fields anywhere.
 """
 
 from __future__ import annotations
+
+import frappe
 
 from tap_lms.tap_app.api import tap_app_method
 from shared.progress.rewards import (
@@ -66,4 +76,50 @@ def get_reward_config():
         "gems_submission_review_valid": gems_for_submission_review_valid(),
         "max_submission_attempts": max_submission_attempts(),
         "max_submissions_per_week": max_submissions_per_week(),
+    }
+
+
+@tap_app_method
+def get_languages():
+    """Worker route: GET /app/config/languages -> FRAPPE_METHODS.getLanguages
+    ("tap_lms.tap_app.api.config.get_languages"). Companion to
+    get_reward_config above -- same module, same read-only,
+    deployment-wide (not student-scoped) posture, meant to be cached by
+    the Worker the same way rewardConfig.ts caches get_reward_config's
+    own response, since the set of configured TAP Language rows changes
+    about as rarely as the reward schedule does.
+
+    Returns every TAP Language row as {"by_code": {code: display_name}}
+    plus a flat "languages" list of [{"code": ..., "name": ...}, ...] for
+    a client that wants to render an ordered picker rather than iterate a
+    dict. Both shapes carry the exact same rows; which one a given
+    client uses is up to it.
+
+    language_code falls back to the TAP Language document's own name
+    (frappe autoname) whenever language_code itself is blank, so a row
+    missing that field still shows up rather than being silently
+    dropped -- the same "never silently drop a row" posture
+    get_profile_fields already takes for a student's own language
+    lookup (shared/profile/student.py).
+
+    No pagination, no filtering -- this is a small, slow-changing
+    reference table (same as get_reward_config's own numbers), not a
+    student- or request-scoped lookup.
+    """
+    rows = frappe.get_all(
+        "TAP Language",
+        fields=["name", "language_code", "language_name"],
+        order_by="language_name asc",
+    )
+    by_code = {}
+    languages = []
+    for row in rows:
+        code = row.get("language_code") or row.get("name")
+        display_name = row.get("language_name") or code
+        by_code[code] = display_name
+        languages.append({"code": code, "name": display_name})
+
+    return {
+        "by_code": by_code,
+        "languages": languages,
     }
