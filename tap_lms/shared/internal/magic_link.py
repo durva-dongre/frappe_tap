@@ -90,6 +90,12 @@ _IN_PROGRESS_STATUSES = ("Pending", "Processing")
 # module docstring, "SUBMISSION_NAME FALLBACK".
 _FALLBACK_SUBMISSION_NAME = "your assignment"
 
+# Shown in place of a greeting name for mint_magic_link's invite_name
+# field, when the phone resolves to no Student at all, or every
+# resolved Student's name1 is blank -- see mint_magic_link's own
+# docstring, "INVITE_NAME (this revision)".
+_FALLBACK_INVITE_NAME = "champ"
+
 
 def _append_student_id_param(url: str, student_id: str | None) -> str:
     """(unchanged from prior revision -- see module docstring of that
@@ -175,14 +181,143 @@ def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int
     }
 
 
+def _resolve_invite_name(phone: str) -> str:
+    """Computes a greeting name for an INVITE message (e.g. the "Hi
+    {{1}}" HSM template), for mint_magic_link only -- NEVER mints a
+    student-specific link, and plays no role in the single, phone-scoped
+    magic_link/magic_link_url this function already returns, which stay
+    completely unaffected by this.
+
+    Resolves every Student on this phone (shared.auth.roster.
+    get_students_for_phone -- same roster lookup
+    mint_magic_link_for_last_submission already uses), extracts each
+    one's first name (_first_name_from_full_name, off Student.name1 --
+    there is no separate first-name field), and joins them the same
+    "A, B & C" way an invite naturally reads for a shared household
+    phone (_join_first_names) -- one student: just their first name;
+    siblings: "Om & Omika", "Om, Omika & Rohan", etc.
+
+    Falls back to _FALLBACK_INVITE_NAME ("champ") whenever this phone
+    resolves to no Student at all, or every resolved Student's name1 is
+    blank -- an invite should never greet someone with a blank "Hi ,".
+
+    This is a pure, read-only lookup (get_students_for_phone only) --
+    it mints nothing, creates nothing, and never raises; any lookup
+    failure simply falls through to the champ fallback rather than
+    aborting the invite link mint itself.
+    """
+    try:
+        students = get_students_for_phone(phone)
+    except SharedError:
+        students = []
+
+    first_names = [_first_name_from_full_name(s.get("name1")) for s in (students or [])]
+    joined = _join_first_names(first_names)
+    return joined or _FALLBACK_INVITE_NAME
+
+
 @frappe.whitelist()
 def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = None,
                      ttl_seconds: int | None = None, student_id: str | None = None):
-    """(unchanged from prior revision.)"""
+    """(Core minting behavior -- token, magic_link, magic_link_url,
+    dest_type/dest_id/expires_in -- UNCHANGED from the prior revision.
+    See that revision's own docstring for access-scope and secret-
+    rotation notes, carried over unchanged.)
+
+    INVITE_NAME (this revision): the response now ALSO carries
+    "invite_name" -- a single, additive, read-only field meant for an
+    invite-style HSM template's "Hi {{1}}" slot (e.g. "Hi Om 🥰 Guess
+    what? You're invited..."). It is computed by _resolve_invite_name:
+    the joined first name(s) of every Student on this phone ("Om" for a
+    single student, "Om & Omika" for siblings), falling back to the
+    literal "champ" whenever no name can be resolved at all.
+
+    invite_name is deliberately NOT student-specific and mints NOTHING
+    extra: this function still returns exactly ONE magic_link/
+    magic_link_url for the phone as a whole (unchanged), never one per
+    sibling -- invite_name only changes what greeting name a template
+    puts next to that one shared link. A caller that doesn't care about
+    this (any existing caller of mint_magic_link) can simply ignore the
+    new key; every other returned field is unaffected.
+    """
     try:
-        return {"ok": True, **_mint_link(phone, dest_type, dest_id, ttl_seconds, student_id)}
+        result = {"ok": True, **_mint_link(phone, dest_type, dest_id, ttl_seconds, student_id)}
+        result["invite_name"] = _resolve_invite_name(phone)
+        return result
     except SharedError as e:
         frappe.log_error(title="mint_magic_link failed", message=f"phone={phone} dest_type={dest_type} error={e}")
+        return {"ok": False, "error_code": e.code, "error": e.message}
+
+
+@frappe.whitelist()
+def mint_magic_link_with_names(phone: str, dest_type: str = "home", dest_id: str | None = None,
+                                ttl_seconds: int | None = None):
+    """Mints ONE bare magic link for `phone` (via _mint_link -- same
+    single-link behavior as mint_magic_link, no per-sibling branching, no
+    dest_id requirement beyond what _mint_link already enforces for
+    dest_type), and additionally resolves every sibling Student on that
+    phone (shared.auth.roster.get_students_for_phone) purely to build a
+    greeting name for the message -- WITHOUT requiring any of them to
+    have a submission.
+
+    This is the right endpoint for an INVITE-style HSM template (e.g.
+    "Hi {{1}}, you're invited to join the TAP App!") where there is only
+    ONE shared link to send (not one per sibling, unlike
+    mint_magic_link_for_last_submission), and the greeting name must
+    still work even for a phone with zero submissions, zero enrollment,
+    or even zero Student rows at all -- none of which should block
+    sending an invite.
+
+    NAME FIELDS (built the same way as
+    mint_magic_link_for_last_submission's own first_name /
+    first_names_joined, via the same _first_name_from_full_name /
+    _join_first_names helpers, but over EVERY Student on the phone, not
+    only those with a resolvable submission):
+
+      - "first_names_joined": "Om & Omika" for two siblings, "Om" for
+        one, "" if get_students_for_phone returns no rows at all for
+        this phone (an invite to a phone with no Student record yet --
+        the caller's own HSM/flow logic decides what greeting to fall
+        back to in that case, e.g. a generic "there").
+      - "sibling_count": count of Student rows actually found on this
+        phone (0 if none) -- NOT gated on submissions at all, unlike the
+        same-named field on mint_magic_link_for_last_submission.
+
+    Returns on success:
+        {
+            "ok": True,
+            "sibling_count": <int>,
+            "first_names_joined": "<e.g. 'Om & Omika', or '' if no student found>",
+            "magic_link": "...",
+            "magic_link_url": "...",
+            "dest_type": "...",
+            "dest_id": ...,
+            "expires_in": <seconds>,
+        }
+    or {"ok": False, "error_code": ..., "error": ...} if minting itself
+    fails (bad dest_type, missing dest_id where required, or an
+    unconfigured Shared Settings secret/base-url) -- a phone with no
+    Student rows at all is NOT treated as an error here, unlike
+    mint_magic_link_for_last_submission's own "no_student_for_phone"
+    case, since an invite must still be sendable to a brand-new phone.
+    """
+    try:
+        link_result = _mint_link(phone, dest_type, dest_id, ttl_seconds)
+
+        students = get_students_for_phone(phone) or []
+        first_names = [_first_name_from_full_name(s.get("name1")) for s in students]
+
+        return {
+            "ok": True,
+            "sibling_count": len(students),
+            "first_names_joined": _join_first_names(first_names),
+            **link_result,
+        }
+    except SharedError as e:
+        frappe.log_error(
+            title="mint_magic_link_with_names failed",
+            message=f"phone={phone} dest_type={dest_type} error={e}",
+        )
         return {"ok": False, "error_code": e.code, "error": e.message}
 
 
