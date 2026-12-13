@@ -1,6 +1,3 @@
-# Copyright (c) 2026, Techt4dev and contributors
-# For license information, please see license.txt
-
 """
 tap_lms/shared/internal/magic_link.py
 
@@ -95,6 +92,35 @@ _FALLBACK_SUBMISSION_NAME = "your assignment"
 # resolved Student's name1 is blank -- see mint_magic_link's own
 # docstring, "INVITE_NAME (this revision)".
 _FALLBACK_INVITE_NAME = "champ"
+
+# STATUS -> EMOJI (this revision): mint_magic_link_for_last_submission's
+# "status" field is now rendered as one of these emoji directly, instead
+# of the plain word "valid"/"invalid"/"pending" -- see that function's
+# own docstring, "STATUS AS EMOJI", for why. HSM templates have no
+# conditional logic of their own, so this mapping has to happen here, on
+# the backend, rather than in the WhatsApp/Glific flow.
+_STATUS_EMOJI = {
+    "valid": "✅",
+    "invalid": "⚠️",
+    "pending": "⏳",
+}
+
+
+def _status_with_emoji(status: str) -> str:
+    """Appends the display emoji (see _STATUS_EMOJI) AFTER the plain
+    status word itself, e.g. "invalid" -> "invalid ⚠️", rather than
+    replacing it -- the plain word stays first and unchanged so any
+    existing matcher keyed off it (e.g. a WhatsApp/Glific flow's "has
+    any word: valid / invalid / pending" switch) keeps matching exactly
+    as before. Falls back to the plain status string alone, with no
+    emoji appended, for any value not in _STATUS_EMOJI (there is
+    currently no such value reachable from _classify_submission_status
+    for an entry that makes it into `links` -- "not_submitted" never
+    reaches this point -- but this still never raises for a future/
+    unexpected value, rather than crashing an otherwise-successful
+    mint)."""
+    emoji = _STATUS_EMOJI.get(status)
+    return f"{status} {emoji}" if emoji else status
 
 
 def _append_student_id_param(url: str, student_id: str | None) -> str:
@@ -449,7 +475,12 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                     "student_id": "ST00000123",
                     "student_name": "<Student.name1, full name>",
                     "first_name": "<first word of Student.name1>",
-                    "status": "valid" | "invalid" | "pending",
+                    "status": "valid ✅" | "invalid ⚠️" | "pending ⏳"
+                        (plain word plus trailing emoji -- see
+                        _status_with_emoji; the leading word is
+                        unchanged from before this revision, so an
+                        existing "has any word" flow match on
+                        valid/invalid/pending still matches),
                     "submission_name": "<Assignment.assignment_name, or "
                         "'your assignment' if unresolved -- never blank>",
                     "magic_link": "...",
@@ -493,7 +524,15 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                 "student_id": student_id,
                 "student_name": student_name,
                 "first_name": first_name,
-                "status": status,
+                # STATUS WITH EMOJI (this revision): "status" now carries
+                # the plain word PLUS a trailing display emoji, e.g.
+                # "invalid ⚠️", rather than the bare word alone -- see
+                # _status_with_emoji's own docstring. The plain word
+                # stays first and unchanged, so an existing "has any
+                # word: valid / invalid / pending" flow switch keeps
+                # matching exactly as before; this is purely additive at
+                # the end of the string.
+                "status": _status_with_emoji(status),
                 "submission_name": _resolve_assignment_name_or_fallback(submission),
                 **link_result,
             })
