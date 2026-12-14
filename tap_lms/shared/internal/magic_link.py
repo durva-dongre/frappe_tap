@@ -6,44 +6,36 @@ the full original text describing mint_magic_link and
 mint_magic_link_for_last_submission's access scope, secret rotation,
 st_id semantics, and the enrollment-side-effect-free guarantee.)
 
-THIS REVISION -- FLAT, NUMBERED LINK FIELDS FOR GLIFIC TEMPLATING
+THIS REVISION -- `links` IS NOW A DICT KEYED BY STRING INDEX, NOT A LIST
 (mint_magic_link_for_last_submission only)
 -----------------------------------------------------------------------
-Glific's HSM templating syntax (@results.<webhook>.message.<path>) cannot
-index into a JSON array at all -- a variable like
-"@results.feedback_check_api.message.links.0.status" is NOT valid Glific
-templating syntax (Glific has no array-index operator in this position),
-so every such variable in the flow's templates rendered as a literal,
-unresolved placeholder instead of the intended value. This is a Glific
-templating limitation, not a bug in how `links` was being built -- the
-array itself (student_id, student_name, first_name, status,
-submission_name, magic_link, magic_link_url, dest_type, dest_id per
-entry) is completely unchanged by this revision; see the module docstring
-revision above this one for everything about its contents.
+Glific's HSM templating syntax (@results.<webhook>.message.<path>) reads
+a dotted path straight off the parsed JSON response -- it has no
+"index into this array" operator. A variable like
+"@results.feedback_check_api.message.links.0.status" therefore only ever
+resolves if "links" is itself a JSON OBJECT with a string key "0" (whose
+value is, in turn, an object with a "status" key) -- NOT a JSON array,
+even though a JSON array's 0th element is conceptually "index 0" too.
+That mismatch (links being emitted as a `[...]` array rather than a
+`{...}` object) is why every "links.N.field" variable in the flow's
+existing templates rendered as a literal, unresolved placeholder.
 
-FIX: mint_magic_link_for_last_submission's response now ALSO includes
-flat, numbered top-level keys -- link_1_*, link_2_*, link_3_* -- one set
-per sibling actually present in `links`, up to the first 3 (the flow's
-own templates, e.g. tapapp_test_feedback_3_siblings_v1_en, never
-reference a 4th). These are PURELY ADDITIVE: `links` (the array),
-`mode`, `sibling_count`, and `first_names_joined` are all still returned
-exactly as before, unchanged, for any caller that doesn't need the flat
-keys. Nothing about token minting, enrollment state, or any other
-function in this module is touched.
+FIX: `links` is now built as a dict, with the string keys "0", "1", "2",
+... (one per sibling actually present, in the same order a list would
+have used), instead of a list. Each value is the exact same per-sibling
+object as before (student_id, student_name, first_name, status,
+submission_name, magic_link, magic_link_url, dest_type, dest_id,
+expires_in) -- UNCHANGED in shape and contents, only the thing holding
+them switched from a list to a dict so Glific's own
+"links.0.status"-style path (already written into the flow, with no flow
+edit required) resolves correctly. `mode`, `sibling_count`, and
+`first_names_joined` are all unchanged.
 
-Each link_<n>_ group carries exactly the fields the flow's existing
-templates reference: first_name, status, submission_name, magic_link_url,
-dest_id -- via _flatten_links_for_glific, using 1-based numbering (link_1
-is the FIRST entry in `links`, matching the flow's own "_3_siblings" /
-"multi_siblings" naming, which is itself 1-based in spirit even though
-the underlying Glific variable paths index the array at 0).
-
-If `links` has fewer than 3 entries, the higher-numbered keys
-(link_2_*/link_3_*) are simply ABSENT from the response -- never present
-with blank/empty-string values -- since a missing key is what lets the
-flow's own sibling_count-based routing (None/Single/Siblings/Other) reach
-the correct single- or two-sibling template before any reference to a
-nonexistent link_3_* key is even evaluated.
+A caller written against the OLD shape (iterating `links` as a Python
+list, or JSON-decoding it expecting a JSON array) would break on this
+change, since `links` is no longer `[...]` but `{...}`. There is
+currently no other known caller of mint_magic_link_for_last_submission
+besides this one Glific flow.
 """
 
 from __future__ import annotations
@@ -94,15 +86,7 @@ _STATUS_EMOJI = {
     "pending": "⏳",
 }
 
-# How many siblings' worth of flat link_<n>_* keys to emit -- see this
-# revision's own module-docstring section above. The flow's own
-# templates (tapapp_test_feedback_valid/invalid, _multi_siblings,
-# _3_siblings) never reference past the 3rd.
-_MAX_FLAT_LINKS = 3
 
-# Exactly the fields the flow's existing Glific templates reference off
-# each links[] entry, in this order -- see _flatten_links_for_glific.
-_FLAT_LINK_FIELDS = ("first_name", "status", "submission_name", "magic_link_url", "dest_id")
 
 
 def _status_with_emoji(status: str) -> str:
@@ -179,42 +163,22 @@ def _join_first_names(first_names: list[str]) -> str:
     return ", ".join(names[:-1]) + " & " + names[-1]
 
 
-def _flatten_links_for_glific(links: list[dict]) -> dict:
-    """Flattens the first _MAX_FLAT_LINKS (3) entries of `links` into
-    flat, numbered, 1-based top-level keys -- link_1_first_name,
-    link_1_status, link_1_submission_name, link_1_magic_link_url,
-    link_1_dest_id, then link_2_*, link_3_* -- because Glific's
-    @results.<webhook>.message.<path> templating syntax cannot index
-    into a JSON array at all (see this revision's own module-docstring
-    section, "FLAT, NUMBERED LINK FIELDS FOR GLIFIC TEMPLATING", for the
-    full why).
+def _links_as_indexed_dict(links: list[dict]) -> dict:
+    """Converts a plain, 0-indexed Python list of per-sibling link
+    objects into a dict keyed by the STRING form of each index ("0",
+    "1", "2", ...) -- same order, same per-sibling objects, completely
+    unchanged in shape/contents. This is the ONLY structural change this
+    revision makes: Glific's "links.0.status"-style templating path
+    (already written into the flow, untouched by this revision) resolves
+    against a JSON object with a "0" key, never against a JSON array --
+    see this module's own top-of-file docstring, "`links` IS NOW A DICT
+    KEYED BY STRING INDEX, NOT A LIST", for the full why.
 
-    Only emits keys for siblings actually present: if `links` has only 1
-    or 2 entries, link_2_*/link_3_* (or just link_3_*) are entirely
-    ABSENT from the returned dict -- never present with blank/empty-
-    string placeholder values -- since the flow's own sibling_count-
-    based routing (None/Single/Siblings/Other) always reaches the
-    correct single- or two-sibling template before any reference to a
-    higher-numbered, nonexistent key would be evaluated.
-
-    Only pulls _FLAT_LINK_FIELDS (first_name, status, submission_name,
-    magic_link_url, dest_id) per sibling -- exactly the fields the
-    flow's existing templates (tapapp_test_feedback_valid_v1_en,
-    _invalid_v4_en, _multi_siblings_v5_en, _3_siblings_v1_en) actually
-    reference off each links[] entry. Any other per-entry field (e.g.
-    student_id, student_name, magic_link, dest_type, expires_in) is left
-    out of the flat form -- still fully present in `links` itself for
-    any caller that wants it there.
-
-    Never raises: a missing field on an entry (shouldn't happen, given
-    how `links` is built, but this stays defensive) is read via .get and
-    simply becomes None/absent rather than a KeyError.
+    Never raises; an empty list in gives an empty dict out (`{}`), the
+    direct dict equivalent of what `mode == "none"` already returns as
+    `links: []` before this revision.
     """
-    flat: dict = {}
-    for i, entry in enumerate(links[:_MAX_FLAT_LINKS], start=1):
-        for field in _FLAT_LINK_FIELDS:
-            flat[f"link_{i}_{field}"] = entry.get(field)
-    return flat
+    return {str(i): entry for i, entry in enumerate(links)}
 
 
 def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int | None,
@@ -469,33 +433,26 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
     classification, no enrollment-state side effects, mode computation --
     is UNCHANGED from prior revisions; see those revisions' own
     docstrings for the full worked examples and reasoning. This revision
-    only ADDS the flat link_<n>_* fields described below -- see also this
-    module's own top-of-file docstring, "FLAT, NUMBERED LINK FIELDS FOR
-    GLIFIC TEMPLATING".)
+    changes ONLY the data TYPE of `links` -- see also this module's own
+    top-of-file docstring, "`links` IS NOW A DICT KEYED BY STRING INDEX,
+    NOT A LIST".)
 
     FIELDS:
 
-      - "links" (unchanged array; still the full, per-sibling detail --
+      - "links" is now a DICT, keyed by the string index of each sibling
+        ("0", "1", "2", ...), rather than a plain JSON array -- so that
+        Glific's existing "@results.feedback_check_api.message.links.0.
+        status"-style templating path (already written into the flow;
+        no flow edit required) resolves correctly. Each value under
+        "links" is the exact same per-sibling object as always --
         student_id, student_name, first_name, status, submission_name,
         magic_link, magic_link_url, dest_type, dest_id, expires_in --
-        exactly as before this revision).
+        completely unchanged in shape/contents, built via
+        _links_as_indexed_dict from the same list this function always
+        assembled internally.
 
       - "mode" / "sibling_count" / "first_names_joined" (unchanged,
         top-level, as before).
-
-      - link_1_first_name, link_1_status, link_1_submission_name,
-        link_1_magic_link_url, link_1_dest_id -- and link_2_*, link_3_*
-        the same way -- are NEW in this revision: a flat, numbered,
-        1-based mirror of the first 3 entries of `links`, added because
-        Glific's templating syntax cannot index into a JSON array at
-        all, so a variable like
-        "@results.feedback_check_api.message.links.0.status" never
-        resolves in an HSM template -- only a flat path like
-        "@results.feedback_check_api.message.link_1_status" does. Built
-        by _flatten_links_for_glific; see that function's own docstring
-        for exactly which fields are included and what happens when
-        there are fewer than 3 siblings (the higher-numbered keys are
-        simply absent, never blank).
 
     Returns on success:
         {
@@ -503,23 +460,26 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
             "mode": "single" | "siblings" | "none",
             "sibling_count": <int>,
             "first_names_joined": "<e.g. 'Aarav, Priya & Rohan'>",
-            "links": [ ... unchanged, full per-sibling objects ... ],
-            "link_1_first_name": "...",      # present iff sibling_count >= 1
-            "link_1_status": "valid ✅" | "invalid ⚠️" | "pending ⏳",
-            "link_1_submission_name": "...",
-            "link_1_magic_link_url": "...",
-            "link_1_dest_id": "...",
-            "link_2_first_name": "...",      # present iff sibling_count >= 2
-            "link_2_status": "...",
-            "link_2_submission_name": "...",
-            "link_2_magic_link_url": "...",
-            "link_2_dest_id": "...",
-            "link_3_first_name": "...",      # present iff sibling_count >= 3
-            "link_3_status": "...",
-            "link_3_submission_name": "...",
-            "link_3_magic_link_url": "...",
-            "link_3_dest_id": "...",
+            "links": {
+                "0": {
+                    "student_id": "ST00000123",
+                    "student_name": "<Student.name1, full name>",
+                    "first_name": "<first word of Student.name1>",
+                    "status": "valid ✅" | "invalid ⚠️" | "pending ⏳",
+                    "submission_name": "<Assignment.assignment_name, or "
+                        "'your assignment' if unresolved -- never blank>",
+                    "magic_link": "...",
+                    "magic_link_url": "...?st_id=ST00000123",
+                    "dest_type": "feedback" (or whatever was passed in),
+                    "dest_id": "<tabSubmission.name for this sibling>",
+                    "expires_in": <seconds>,
+                },
+                "1": { ... same shape, next sibling ... },
+                ...
+            },
         }
+    ("links" is `{}` -- an empty dict -- when there is nothing to
+    report, e.g. mode == "none".)
     or {"ok": False, "error_code": ..., "error": ...} -- same failure
     cases as before (no student at all for this phone, or a Shared
     Settings-level minting misconfiguration affecting every sibling).
@@ -569,18 +529,18 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         sibling_count = len(links)
         first_names_joined = _join_first_names([entry["first_name"] for entry in links])
 
-        result = {
+        return {
             "ok": True,
             "mode": mode,
             "sibling_count": sibling_count,
             "first_names_joined": first_names_joined,
-            "links": links,
+            # Dict, keyed by string index ("0", "1", "2", ...) -- NOT a
+            # list -- so Glific's existing "links.0.status"-style
+            # templating paths resolve with no flow edit needed. See
+            # _links_as_indexed_dict and this module's own top-of-file
+            # docstring.
+            "links": _links_as_indexed_dict(links),
         }
-        # Additive flat keys for Glific templating -- see this
-        # function's own docstring and the module-docstring section
-        # above. `links` itself is left completely untouched.
-        result.update(_flatten_links_for_glific(links))
-        return result
     except SharedError as e:
         frappe.log_error(
             title="mint_magic_link_for_last_submission failed",
