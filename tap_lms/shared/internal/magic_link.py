@@ -4,57 +4,46 @@ tap_lms/shared/internal/magic_link.py
 (... module docstring unchanged from prior revision; see git history for
 the full original text describing mint_magic_link and
 mint_magic_link_for_last_submission's access scope, secret rotation,
-st_id semantics, and the enrollment-side-effect-free guarantee. This
-revision is additive only, described below.)
+st_id semantics, and the enrollment-side-effect-free guarantee.)
 
-THIS REVISION -- ADDITIVE, DISPLAY/MESSAGING FIELDS FOR
-mint_magic_link_for_last_submission
+THIS REVISION -- FLAT, NUMBERED LINK FIELDS FOR GLIFIC TEMPLATING
+(mint_magic_link_for_last_submission only)
 -----------------------------------------------------------------------
-Three additive changes, all scoped to mint_magic_link_for_last_submission
-and its own helpers. Nothing about mint_magic_link, token minting,
-verification, or enrollment state is touched.
+Glific's HSM templating syntax (@results.<webhook>.message.<path>) cannot
+index into a JSON array at all -- a variable like
+"@results.feedback_check_api.message.links.0.status" is NOT valid Glific
+templating syntax (Glific has no array-index operator in this position),
+so every such variable in the flow's templates rendered as a literal,
+unresolved placeholder instead of the intended value. This is a Glific
+templating limitation, not a bug in how `links` was being built -- the
+array itself (student_id, student_name, first_name, status,
+submission_name, magic_link, magic_link_url, dest_type, dest_id per
+entry) is completely unchanged by this revision; see the module docstring
+revision above this one for everything about its contents.
 
-1. PER-SIBLING first_name: Student.name1 holds a full display name (e.g.
-   "Aarav Shah") with no separate first-name field anywhere on the
-   doctype. _first_name_from_full_name extracts just the first
-   whitespace-separated word. Each entry in `links` now also carries
-   "first_name" alongside the existing "student_name" (student_name
-   stays the full name, unchanged, for any existing caller relying on
-   it) -- first_name is purely additive.
+FIX: mint_magic_link_for_last_submission's response now ALSO includes
+flat, numbered top-level keys -- link_1_*, link_2_*, link_3_* -- one set
+per sibling actually present in `links`, up to the first 3 (the flow's
+own templates, e.g. tapapp_test_feedback_3_siblings_v1_en, never
+reference a 4th). These are PURELY ADDITIVE: `links` (the array),
+`mode`, `sibling_count`, and `first_names_joined` are all still returned
+exactly as before, unchanged, for any caller that doesn't need the flat
+keys. Nothing about token minting, enrollment state, or any other
+function in this module is touched.
 
-2. TOP-LEVEL first_names_joined: a single string joining every sibling's
-   first_name in `links`, in the natural "Aarav, Priya & Rohan" form (one
-   name: just the name; two names: "A & B"; three or more: comma-joined
-   with "&" before the last) -- built via _join_first_names. Meant to be
-   dropped directly into an HSM template body so the calling WhatsApp/
-   Glific flow doesn't need to do this formatting itself. Always present
-   (empty string "" when links is empty) regardless of mode, so the
-   caller never has to check for the key's existence.
+Each link_<n>_ group carries exactly the fields the flow's existing
+templates reference: first_name, status, submission_name, magic_link_url,
+dest_id -- via _flatten_links_for_glific, using 1-based numbering (link_1
+is the FIRST entry in `links`, matching the flow's own "_3_siblings" /
+"multi_siblings" naming, which is itself 1-based in spirit even though
+the underlying Glific variable paths index the array at 0).
 
-3. TOP-LEVEL sibling_count: the count of entries actually in `links` --
-   i.e. exactly how many magic links / HSM buttons are about to be sent.
-   Always present (0 when links is empty), not only when mode ==
-   "siblings" -- a single-student phone with a real submission still
-   reports sibling_count: 1, so the calling flow can use one field
-   consistently rather than branching on `mode` first. This is a COUNT
-   OF LINKS, not a count of Student rows on the phone (a sibling with no
-   submission yet contributes no entry to `links` and is therefore not
-   counted) -- matching exactly how many link-bearing buttons the HSM
-   template needs.
-
-SUBMISSION_NAME FALLBACK (no longer ever blank):
-_resolve_assignment_name previously returned None whenever
-assignment_id_link/assign_id were both empty, or the referenced
-Assignment document no longer existed (a stale/deleted reference) --
-which surfaced as a blank in outgoing messages. It still tries the exact
-same resolution order (assignment_id_link, then assign_id, as an
-Assignment document name via frappe.db.get_value), but now ALWAYS returns
-a non-empty display string: the resolved assignment_name on success, or
-the literal fallback label "your assignment" whenever nothing resolves.
-This fallback is applied once, at the single call site in
-mint_magic_link_for_last_submission, via _resolve_assignment_name_or_fallback,
-so _resolve_assignment_name's own None-returning contract (documented on
-itself) is left intact for any other, hypothetical caller.
+If `links` has fewer than 3 entries, the higher-numbered keys
+(link_2_*/link_3_*) are simply ABSENT from the response -- never present
+with blank/empty-string values -- since a missing key is what lets the
+flow's own sibling_count-based routing (None/Single/Siblings/Other) reach
+the correct single- or two-sibling template before any reference to a
+nonexistent link_3_* key is even evaluated.
 """
 
 from __future__ import annotations
@@ -93,17 +82,27 @@ _FALLBACK_SUBMISSION_NAME = "your assignment"
 # docstring, "INVITE_NAME (this revision)".
 _FALLBACK_INVITE_NAME = "champ"
 
-# STATUS -> EMOJI (this revision): mint_magic_link_for_last_submission's
-# "status" field is now rendered as one of these emoji directly, instead
-# of the plain word "valid"/"invalid"/"pending" -- see that function's
-# own docstring, "STATUS AS EMOJI", for why. HSM templates have no
-# conditional logic of their own, so this mapping has to happen here, on
-# the backend, rather than in the WhatsApp/Glific flow.
+# STATUS -> EMOJI: mint_magic_link_for_last_submission's "status" field
+# is rendered as one of these emoji directly, instead of the plain word
+# "valid"/"invalid"/"pending" -- see that function's own docstring,
+# "STATUS AS EMOJI". HSM templates have no conditional logic of their
+# own, so this mapping has to happen here, on the backend, rather than in
+# the WhatsApp/Glific flow.
 _STATUS_EMOJI = {
     "valid": "✅",
     "invalid": "⚠️",
     "pending": "⏳",
 }
+
+# How many siblings' worth of flat link_<n>_* keys to emit -- see this
+# revision's own module-docstring section above. The flow's own
+# templates (tapapp_test_feedback_valid/invalid, _multi_siblings,
+# _3_siblings) never reference past the 3rd.
+_MAX_FLAT_LINKS = 3
+
+# Exactly the fields the flow's existing Glific templates reference off
+# each links[] entry, in this order -- see _flatten_links_for_glific.
+_FLAT_LINK_FIELDS = ("first_name", "status", "submission_name", "magic_link_url", "dest_id")
 
 
 def _status_with_emoji(status: str) -> str:
@@ -124,10 +123,9 @@ def _status_with_emoji(status: str) -> str:
 
 
 def _append_student_id_param(url: str, student_id: str | None) -> str:
-    """(unchanged from prior revision -- see module docstring of that
-    revision for the full why/how.) Appends `st_id=<student_id>` to a
-    minted magic_link_url, when a student_id is given. Purely a URL
-    convenience, never part of the signed V2 token."""
+    """Appends `st_id=<student_id>` to a minted magic_link_url, when a
+    student_id is given. Purely a URL convenience, never part of the
+    signed V2 token."""
     if not student_id:
         return url
     parts = urllib.parse.urlsplit(url)
@@ -181,11 +179,49 @@ def _join_first_names(first_names: list[str]) -> str:
     return ", ".join(names[:-1]) + " & " + names[-1]
 
 
+def _flatten_links_for_glific(links: list[dict]) -> dict:
+    """Flattens the first _MAX_FLAT_LINKS (3) entries of `links` into
+    flat, numbered, 1-based top-level keys -- link_1_first_name,
+    link_1_status, link_1_submission_name, link_1_magic_link_url,
+    link_1_dest_id, then link_2_*, link_3_* -- because Glific's
+    @results.<webhook>.message.<path> templating syntax cannot index
+    into a JSON array at all (see this revision's own module-docstring
+    section, "FLAT, NUMBERED LINK FIELDS FOR GLIFIC TEMPLATING", for the
+    full why).
+
+    Only emits keys for siblings actually present: if `links` has only 1
+    or 2 entries, link_2_*/link_3_* (or just link_3_*) are entirely
+    ABSENT from the returned dict -- never present with blank/empty-
+    string placeholder values -- since the flow's own sibling_count-
+    based routing (None/Single/Siblings/Other) always reaches the
+    correct single- or two-sibling template before any reference to a
+    higher-numbered, nonexistent key would be evaluated.
+
+    Only pulls _FLAT_LINK_FIELDS (first_name, status, submission_name,
+    magic_link_url, dest_id) per sibling -- exactly the fields the
+    flow's existing templates (tapapp_test_feedback_valid_v1_en,
+    _invalid_v4_en, _multi_siblings_v5_en, _3_siblings_v1_en) actually
+    reference off each links[] entry. Any other per-entry field (e.g.
+    student_id, student_name, magic_link, dest_type, expires_in) is left
+    out of the flat form -- still fully present in `links` itself for
+    any caller that wants it there.
+
+    Never raises: a missing field on an entry (shouldn't happen, given
+    how `links` is built, but this stays defensive) is read via .get and
+    simply becomes None/absent rather than a KeyError.
+    """
+    flat: dict = {}
+    for i, entry in enumerate(links[:_MAX_FLAT_LINKS], start=1):
+        for field in _FLAT_LINK_FIELDS:
+            flat[f"link_{i}_{field}"] = entry.get(field)
+    return flat
+
+
 def _mint_link(phone: str, dest_type: str, dest_id: str | None, ttl_seconds: int | None,
                 student_id: str | None = None) -> dict:
-    """(unchanged from prior revision.) Shared minting core used by both
-    endpoints -- builds the V2 token and the full, shareable URL, with an
-    optional ?st_id=<student_id> appended onto magic_link_url only."""
+    """Shared minting core used by both endpoints -- builds the V2 token
+    and the full, shareable URL, with an optional ?st_id=<student_id>
+    appended onto magic_link_url only."""
     if dest_type not in _VALID_DEST_TYPES:
         raise InvalidInput("dest_type must be one of: " + ", ".join(_VALID_DEST_TYPES))
     if dest_type in ("feedback", "submit") and not dest_id:
@@ -246,17 +282,16 @@ def _resolve_invite_name(phone: str) -> str:
 def mint_magic_link(phone: str, dest_type: str = "home", dest_id: str | None = None,
                      ttl_seconds: int | None = None, student_id: str | None = None):
     """(Core minting behavior -- token, magic_link, magic_link_url,
-    dest_type/dest_id/expires_in -- UNCHANGED from the prior revision.
-    See that revision's own docstring for access-scope and secret-
-    rotation notes, carried over unchanged.)
+    dest_type/dest_id/expires_in -- UNCHANGED. See prior revisions for
+    access-scope and secret-rotation notes.)
 
-    INVITE_NAME (this revision): the response now ALSO carries
-    "invite_name" -- a single, additive, read-only field meant for an
-    invite-style HSM template's "Hi {{1}}" slot (e.g. "Hi Om 🥰 Guess
-    what? You're invited..."). It is computed by _resolve_invite_name:
-    the joined first name(s) of every Student on this phone ("Om" for a
-    single student, "Om & Omika" for siblings), falling back to the
-    literal "champ" whenever no name can be resolved at all.
+    INVITE_NAME: the response also carries "invite_name" -- a single,
+    additive, read-only field meant for an invite-style HSM template's
+    "Hi {{1}}" slot (e.g. "Hi Om 🥰 Guess what? You're invited..."). It is
+    computed by _resolve_invite_name: the joined first name(s) of every
+    Student on this phone ("Om" for a single student, "Om & Omika" for
+    siblings), falling back to the literal "champ" whenever no name can
+    be resolved at all.
 
     invite_name is deliberately NOT student-specific and mints NOTHING
     extra: this function still returns exactly ONE magic_link/
@@ -348,9 +383,8 @@ def mint_magic_link_with_names(phone: str, dest_type: str = "home", dest_id: str
 
 
 def _classify_submission_status(sub: dict | None) -> str:
-    """(unchanged from prior revision -- see that revision's own
-    docstring for the full submission_validity-based classification
-    table.)"""
+    """(unchanged -- see prior revision's own docstring for the full
+    submission_validity-based classification table.)"""
     if not sub:
         return "not_submitted"
 
@@ -374,9 +408,8 @@ def _classify_submission_status(sub: dict | None) -> str:
 
 
 def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None]:
-    """(unchanged from prior revision.) Resolves (student's active
-    ProgramEnrollment, that enrollment's own most recently modified
-    Submission row)."""
+    """(unchanged.) Resolves (student's active ProgramEnrollment, that
+    enrollment's own most recently modified Submission row)."""
     pe_name = get_active_program_enrollment_name(student_id)
 
     rows = frappe.get_all(
@@ -391,19 +424,19 @@ def _find_last_submission_for_student(student_id: str) -> tuple[str, dict | None
 
 
 def _resolve_assignment_name(sub: dict) -> str | None:
-    """(unchanged from prior revision -- same resolution order, same
-    None-returning contract for any other caller.) Resolves the clean,
-    human-readable assignment name for a submission, preferring
-    assignment_id_link and falling back to assign_id. Returns None if
-    neither field is populated, or if the resolved document name doesn't
-    actually exist as an Assignment.
+    """(unchanged -- same resolution order, same None-returning contract
+    for any other caller.) Resolves the clean, human-readable assignment
+    name for a submission, preferring assignment_id_link and falling
+    back to assign_id. Returns None if neither field is populated, or if
+    the resolved document name doesn't actually exist as an Assignment.
 
     NOTE: this function's own contract is deliberately left
-    None-returning, unchanged -- the non-blank fallback described in the
-    module docstring ("SUBMISSION_NAME FALLBACK") is applied one layer up,
-    by _resolve_assignment_name_or_fallback, so this function stays a pure
-    "resolve or tell me you couldn't" primitive for any other caller that
-    wants to handle a missing name differently.
+    None-returning, unchanged -- the non-blank fallback (see
+    "SUBMISSION_NAME FALLBACK" in a prior revision's module docstring) is
+    applied one layer up, by _resolve_assignment_name_or_fallback, so
+    this function stays a pure "resolve or tell me you couldn't"
+    primitive for any other caller that wants to handle a missing name
+    differently.
     """
     assignment_name_field = sub.get("assignment_id_link") or sub.get("assign_id")
     if not assignment_name_field:
@@ -417,7 +450,7 @@ def _resolve_assignment_name_or_fallback(sub: dict) -> str:
     ("your assignment") whenever _resolve_assignment_name can't resolve a
     real name (missing assignment_id_link/assign_id, or a stale/deleted
     Assignment reference). This is what mint_magic_link_for_last_submission
-    now calls for its own "submission_name" field, so that field is never
+    calls for its own "submission_name" field, so that field is never
     blank in an outgoing message.
     """
     resolved = _resolve_assignment_name(sub)
@@ -434,35 +467,35 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
 
     (Core behavior -- sibling resolution, per-sibling status
     classification, no enrollment-state side effects, mode computation --
-    is UNCHANGED from the prior revision; see that revision's own
-    docstring for the full worked examples and reasoning. This revision
-    only adds the fields described below.)
+    is UNCHANGED from prior revisions; see those revisions' own
+    docstrings for the full worked examples and reasoning. This revision
+    only ADDS the flat link_<n>_* fields described below -- see also this
+    module's own top-of-file docstring, "FLAT, NUMBERED LINK FIELDS FOR
+    GLIFIC TEMPLATING".)
 
-    NEW FIELDS (this revision):
+    FIELDS:
 
-      - Each entry in `links` now also carries "first_name" -- just the
-        first word of that sibling's Student.name1, via
-        _first_name_from_full_name. "student_name" (the full name) is
-        unchanged and still present.
+      - "links" (unchanged array; still the full, per-sibling detail --
+        student_id, student_name, first_name, status, submission_name,
+        magic_link, magic_link_url, dest_type, dest_id, expires_in --
+        exactly as before this revision).
 
-      - "first_names_joined" (top-level, always present, "" if links is
-        empty): every first_name in `links`, in "Aarav, Priya & Rohan"
-        form (one name: itself; two: "A & B"; three+: comma-joined with
-        "&" before the last) -- via _join_first_names. Meant to be
-        dropped directly into an HSM template body.
+      - "mode" / "sibling_count" / "first_names_joined" (unchanged,
+        top-level, as before).
 
-      - "sibling_count" (top-level, always present, 0 if links is
-        empty): the number of entries in `links` -- i.e. exactly how many
-        magic links / HSM link-buttons are about to be sent for this
-        phone. This counts LINKS, not Student rows on the phone -- a
-        sibling with no submission yet contributes no entry to `links`
-        and is not counted.
-
-      - "submission_name" in each `links` entry is now NEVER blank: it
-        falls back to "your assignment" (via
-        _resolve_assignment_name_or_fallback) whenever the real
-        assignment name can't be resolved, instead of returning null as
-        before.
+      - link_1_first_name, link_1_status, link_1_submission_name,
+        link_1_magic_link_url, link_1_dest_id -- and link_2_*, link_3_*
+        the same way -- are NEW in this revision: a flat, numbered,
+        1-based mirror of the first 3 entries of `links`, added because
+        Glific's templating syntax cannot index into a JSON array at
+        all, so a variable like
+        "@results.feedback_check_api.message.links.0.status" never
+        resolves in an HSM template -- only a flat path like
+        "@results.feedback_check_api.message.link_1_status" does. Built
+        by _flatten_links_for_glific; see that function's own docstring
+        for exactly which fields are included and what happens when
+        there are fewer than 3 siblings (the higher-numbered keys are
+        simply absent, never blank).
 
     Returns on success:
         {
@@ -470,27 +503,22 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
             "mode": "single" | "siblings" | "none",
             "sibling_count": <int>,
             "first_names_joined": "<e.g. 'Aarav, Priya & Rohan'>",
-            "links": [
-                {
-                    "student_id": "ST00000123",
-                    "student_name": "<Student.name1, full name>",
-                    "first_name": "<first word of Student.name1>",
-                    "status": "valid ✅" | "invalid ⚠️" | "pending ⏳"
-                        (plain word plus trailing emoji -- see
-                        _status_with_emoji; the leading word is
-                        unchanged from before this revision, so an
-                        existing "has any word" flow match on
-                        valid/invalid/pending still matches),
-                    "submission_name": "<Assignment.assignment_name, or "
-                        "'your assignment' if unresolved -- never blank>",
-                    "magic_link": "...",
-                    "magic_link_url": "...?st_id=ST00000123",
-                    "dest_type": "feedback" (or whatever was passed in),
-                    "dest_id": "<tabSubmission.name for this sibling>",
-                    "expires_in": <seconds>,
-                },
-                ...
-            ],
+            "links": [ ... unchanged, full per-sibling objects ... ],
+            "link_1_first_name": "...",      # present iff sibling_count >= 1
+            "link_1_status": "valid ✅" | "invalid ⚠️" | "pending ⏳",
+            "link_1_submission_name": "...",
+            "link_1_magic_link_url": "...",
+            "link_1_dest_id": "...",
+            "link_2_first_name": "...",      # present iff sibling_count >= 2
+            "link_2_status": "...",
+            "link_2_submission_name": "...",
+            "link_2_magic_link_url": "...",
+            "link_2_dest_id": "...",
+            "link_3_first_name": "...",      # present iff sibling_count >= 3
+            "link_3_status": "...",
+            "link_3_submission_name": "...",
+            "link_3_magic_link_url": "...",
+            "link_3_dest_id": "...",
         }
     or {"ok": False, "error_code": ..., "error": ...} -- same failure
     cases as before (no student at all for this phone, or a Shared
@@ -524,14 +552,12 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                 "student_id": student_id,
                 "student_name": student_name,
                 "first_name": first_name,
-                # STATUS WITH EMOJI (this revision): "status" now carries
-                # the plain word PLUS a trailing display emoji, e.g.
-                # "invalid ⚠️", rather than the bare word alone -- see
-                # _status_with_emoji's own docstring. The plain word
-                # stays first and unchanged, so an existing "has any
-                # word: valid / invalid / pending" flow switch keeps
-                # matching exactly as before; this is purely additive at
-                # the end of the string.
+                # STATUS WITH EMOJI: "status" carries the plain word PLUS
+                # a trailing display emoji, e.g. "invalid ⚠️", rather than
+                # the bare word alone -- see _status_with_emoji's own
+                # docstring. The plain word stays first and unchanged, so
+                # an existing "has any word: valid / invalid / pending"
+                # flow switch keeps matching exactly as before.
                 "status": _status_with_emoji(status),
                 "submission_name": _resolve_assignment_name_or_fallback(submission),
                 **link_result,
@@ -543,13 +569,18 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         sibling_count = len(links)
         first_names_joined = _join_first_names([entry["first_name"] for entry in links])
 
-        return {
+        result = {
             "ok": True,
             "mode": mode,
             "sibling_count": sibling_count,
             "first_names_joined": first_names_joined,
             "links": links,
         }
+        # Additive flat keys for Glific templating -- see this
+        # function's own docstring and the module-docstring section
+        # above. `links` itself is left completely untouched.
+        result.update(_flatten_links_for_glific(links))
+        return result
     except SharedError as e:
         frappe.log_error(
             title="mint_magic_link_for_last_submission failed",
