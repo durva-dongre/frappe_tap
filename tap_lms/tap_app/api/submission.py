@@ -56,6 +56,37 @@ preserves null values deliberately (only `undefined` keys are stripped),
 so this reaches the app as a real null, not an absent key or a 0 -- treat
 it like the other documented nullable fields in API_Reference.md §0.1.
 
+DISPLAY CORRECTIONS (status / result_status) -- THIS REVISION:
+list_submissions and get_submission now apply the exact same read-time-only
+display corrections shared/profile/sync.py's _build_submission_block
+already applies to the last_submission block:
+
+  - status: shared.submission.status.display_submission_status corrects a
+    raw Submission.status of "Failed" to "Completed" whenever
+    result_status actually shows the submission completed (Success -
+    Original or Success - Flagged, per is_submission_complete). This
+    covers a known doctype-review inconsistency where status gets stuck
+    at "Failed" despite a successful grade.
+  - result_status: shared.submission.status.display_result_status
+    downgrades a "Success - Original" result_status to "Success -
+    Flagged" for display whenever submission_validity is explicitly,
+    case-insensitively "invalid" (is_invalid_validity). A result_status
+    of "Failed", "Success - Flagged" already, or a submission_validity
+    that isn't invalid, is left unchanged.
+
+Both corrections are applied ONLY to the values placed in the wire shape
+here -- they never mutate the Submission document itself, and they have
+no effect on reward eligibility (handle_review_result's own
+is_reward_eligible_and_valid gate is independent and uses the raw,
+uncorrected fields) or on unit-completion logic (which is driven by the
+raw result_status via is_submission_complete, in
+shared/progress/unit_progress.py). This simply brings list/get into
+agreement with what /progress/sync and /progress/last_submission already
+show for the exact same submission -- previously a client could see
+"Success - Flagged" from sync's last_submission block for a submission
+that list/get still reported as a plain "Success - Original", which is
+exactly the inconsistency this closes.
+
 Deliberately NO points_awarded/gems_awarded on list/get: submission.list
 and submission.get are plain, ungated historical reads -- there is no
 "have you already seen this" concept here the way there is on
@@ -126,6 +157,7 @@ from shared.progress.unit_progress import (
     find_unit_progress_row_for_submission,
 )
 from shared.submission.object_naming import resolve_wire_submission_id
+from shared.submission.status import display_result_status, display_submission_status
 from shared.errors import InvalidInput, NotFound
 
 
@@ -279,16 +311,38 @@ def _submission_wire_shape(sub, attempt_number: int, attempts_remaining: int, co
     for why. `points` can be JSON null for an ungraded submission -- this
     is a real, intentional value, not a bug.
 
+    DISPLAY CORRECTIONS (status / result_status) -- THIS REVISION: `status`
+    and `result_status` are both corrected for display here, via
+    shared.submission.status.display_submission_status and
+    display_result_status respectively -- the exact same two corrections
+    shared/profile/sync.py's _build_submission_block already applies to
+    the last_submission block, so list/get now agree with sync/
+    last_submission for the same submission instead of showing the raw,
+    uncorrected values. Both corrections are read-time-only: they never
+    write back to the Submission doctype, and they have no effect on
+    reward eligibility or on unit-completion logic (both of which
+    continue to read the RAW result_status/submission_validity directly,
+    never these corrected display values). `submission_validity` itself
+    is passed through unchanged (raw) -- see sync.py's own docstring for
+    why it is kept raw while the other two are corrected.
+
     Deliberately no points_awarded/gems_awarded here -- see module
     docstring. This is a plain historical read; one-time grading-bonus
     notification fields belong only on /progress/sync and
     /progress/last_submission's last_submission payload.
     """
+    raw_status = sub.status
+    raw_result_status = sub.result_status
+    submission_validity = sub.get("submission_validity") if isinstance(sub, dict) else getattr(sub, "submission_validity", None)
+
+    corrected_status = display_submission_status(raw_status, raw_result_status)
+    corrected_result_status = display_result_status(raw_result_status, submission_validity)
+
     return {
         "submission_id": resolve_wire_submission_id(sub),
         "assignment_id_link": _resolve_assignment_id_link(sub),
-        "status": sub.status,
-        "result_status": sub.result_status,
+        "status": corrected_status,
+        "result_status": corrected_result_status,
         "view_url": sub.submission_url,
         "points": sub.grade,
         "overall_feedback_translated": sub.overall_feedback_translated,
@@ -308,7 +362,7 @@ def list_submissions(student_id: str):
         filters={"student_id": student_id},
         fields=["name", "assign_id", "assignment_id_link", "status", "result_status",
                 "submission_url", "grade", "overall_feedback_translated",
-                "audio_feedback_url", "created_at", "modified"],
+                "audio_feedback_url", "created_at", "modified", "submission_validity"],
         order_by="created_at desc",
     )
     out = []
