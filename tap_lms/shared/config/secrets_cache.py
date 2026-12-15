@@ -1,3 +1,4 @@
+
 """
 shared/config/secrets_cache.py
 
@@ -70,13 +71,23 @@ to the old Shared Settings fields: if no enabled Authenticated GCS
 Settings row exists, this raises InvalidInput loudly -- exactly the same
 "no safe default for a credential" policy used for every other secret
 accessor in this file.
+
+SCHOOL LOGIN FLOW
+-----------------
+get_current_academic_year and get_school_token_ttl_seconds back the
+school-login flow (shared/auth/school/*.py, tap_app/api/school.py).
+get_current_academic_year follows the same "no safe default" policy as
+get_magic_link_base_url (an unconfigured year would silently scope every
+Class/roster check against an empty string). get_school_token_ttl_seconds
+follows the same "safe fallback" shape as the other TTL accessors in this
+file.
 """
 from __future__ import annotations
 
 from typing import Optional
 
-from shared.config.settings_cache import DEFAULT_SETTINGS_DOCTYPE, get_shared_settings, get, get_int
-from shared.errors import InvalidInput
+from tap_lms.shared.config.settings_cache import DEFAULT_SETTINGS_DOCTYPE, get_shared_settings, get, get_int
+from tap_lms.shared.errors import InvalidInput
 
 _MAGIC_LINK_TTL_FIELD_FOR_DEST_TYPE = {
     "home": "magic_link_ttl_home",
@@ -121,6 +132,11 @@ _DEFAULT_R2_SWEEP_BATCH_SIZE = 500
 _DEFAULT_GALLERY_SWEEP_LOOKBACK_DAYS = 14
 _DEFAULT_GALLERY_INDEX_CHUNK_SIZE = 100
 _DEFAULT_SHARED_LOGS_RETENTION_DAYS = 90
+
+# Mirrors school_token_ttl_seconds's own doctype-JSON "default". One
+# month (30 days), not 15 minutes -- the school_token in this flow is
+# treated as a longer-lived credential, not a short pre-confirm token.
+_DEFAULT_SCHOOL_TOKEN_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 
 
 def get_worker_internal_secret(doctype: str = DEFAULT_SETTINGS_DOCTYPE) -> str:
@@ -417,3 +433,34 @@ def get_analytics_sheet_tab_name(doctype: str = DEFAULT_SETTINGS_DOCTYPE) -> str
     """Target tab/sheet name within the analytics spreadsheet (Shared
     Settings.analytics_sheet_tab_name, Data, default "Daily Analytics")."""
     return get("analytics_sheet_tab_name", "Daily Analytics", doctype)
+
+
+def get_current_academic_year(doctype: str = DEFAULT_SETTINGS_DOCTYPE) -> str:
+    """Current academic year string (e.g. "2026-27"), configured as
+    Shared Settings.current_academic_year. Used to scope every Class
+    uniqueness check, class-listing call, and "is this student already
+    in a class this year" check in the school login flow.
+
+    Raises InvalidInput if unset or blank -- no safe default for this:
+    an unconfigured value would silently scope every check against an
+    empty string, which could make two different years' Classes collide
+    on uniqueness or silently show a student's old-year class as if it
+    were current. Same "no safe default for a thing that changes meaning
+    of every query" reasoning as get_magic_link_base_url.
+    """
+    year = get_shared_settings(doctype).current_academic_year
+    if not year:
+        raise InvalidInput(
+            "Shared Settings.current_academic_year is not configured; "
+            "set it (e.g. '2026-27') before using the school login flow"
+        )
+    return year
+
+
+def get_school_token_ttl_seconds(doctype: str = DEFAULT_SETTINGS_DOCTYPE) -> int:
+    """TTL, in seconds, for the school_token minted by school.resolve
+    (shared.auth.school.tokens.issue_school_token). Configured as Shared
+    Settings.school_token_ttl_seconds (Int, default 2592000 = 30 days).
+    Same "singleton never re-saved" fallback pattern as every other
+    accessor in this file -- see module docstring."""
+    return get_int("school_token_ttl_seconds", _DEFAULT_SCHOOL_TOKEN_TTL_SECONDS, doctype)

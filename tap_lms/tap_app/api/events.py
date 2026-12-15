@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.events.enrollment import enroll_student_in_event, is_enrolled as _is_enrolled
+from tap_lms.shared.events.enrollment import enroll_student_in_event, is_enrolled as _is_enrolled
 
 
 @tap_app_method

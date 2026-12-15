@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from shared.auth import magic_link, jwt_tokens, roster
-from shared.errors import Forbidden, NotFound
-from shared.profile import sync
+from tap_lms.shared.auth import magic_link, jwt_tokens, roster
+from tap_lms.shared.errors import Forbidden, NotFound
+from tap_lms.shared.profile import sync
 
 
 def redeem_magic_link(token: str) -> dict:

@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import re
 
-from shared.errors import InvalidInput
+from tap_lms.shared.errors import InvalidInput
 
 # ─────────────────────────────────────────────────────────────────────────
 # NEW shape: submissions/tapapp{submission_id}_{media_type}.{ext}

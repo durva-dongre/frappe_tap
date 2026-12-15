@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.profile import student as student_profile
-from shared.enrollment.active_batch import get_active_program_enrollment
+from tap_lms.shared.profile import student as student_profile
+from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment
 
 
 @tap_app_method

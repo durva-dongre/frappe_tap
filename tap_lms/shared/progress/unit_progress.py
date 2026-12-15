@@ -316,8 +316,8 @@ from typing import Optional, TypedDict
 
 import frappe
 
-from shared.errors import InvalidInput, NotFound
-from shared.submission.status import is_submission_complete, is_validity_valid
+from tap_lms.shared.errors import InvalidInput, NotFound
+from tap_lms.shared.submission.status import is_submission_complete, is_validity_valid
 
 VALID_UNIT_TYPES = ("program", "event")
 UNIT_PROGRESS_CHILD_TABLE = "tabUnit Progress"
@@ -429,7 +429,7 @@ def attempt_info_for_submission(submission_name: str) -> tuple[int, int]:
     and shared/profile/sync.py (get_sync_payload, get_last_submission_payload)
     should all call this instead of maintaining their own copy.
     """
-    from shared.progress.rewards import max_submission_attempts
+    from tap_lms.shared.progress.rewards import max_submission_attempts
 
     cap = max_submission_attempts()
     row = find_unit_progress_row_for_submission(submission_name)

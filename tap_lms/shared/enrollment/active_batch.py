@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import frappe
 
-from shared.errors import StudentNotFound
+from tap_lms.shared.errors import StudentNotFound
 
 PROGRAM_ENROLLMENT_TABLE = "tabProgramEnrollment"
 

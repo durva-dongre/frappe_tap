@@ -71,7 +71,7 @@ def next_unit_for(program_enrollment_doc) -> str | None:
         if row.unit_type == "program"
     }
 
-    from shared.progress.unit_progress import force_recompute_if_all_signals_met
+    from tap_lms.shared.progress.unit_progress import force_recompute_if_all_signals_met
 
     for unit in ordered:
         row = progress_by_unit.get(unit)

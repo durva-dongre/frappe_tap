@@ -53,15 +53,15 @@ if _APP_ROOT not in sys.path:
 
 import frappe
 
-from shared.auth.magic_link import create_magic_link_v2
-from shared.auth.roster import get_students_for_phone
-from shared.config.secrets_cache import (
+from tap_lms.shared.auth.magic_link import create_magic_link_v2
+from tap_lms.shared.auth.roster import get_students_for_phone
+from tap_lms.shared.config.secrets_cache import (
     get_magic_link_shared_secret,
     get_magic_link_ttl,
     get_magic_link_base_url,
 )
-from shared.enrollment.active_batch import get_active_program_enrollment_name
-from shared.errors import InvalidInput, SharedError
+from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment_name
+from tap_lms.shared.errors import InvalidInput, SharedError
 
 _VALID_DEST_TYPES = ("home", "feedback", "submit", "later", "gallery")
 

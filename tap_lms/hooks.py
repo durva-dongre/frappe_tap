@@ -1,5 +1,6 @@
 from . import __version__ as app_version
 from frappe import get_all
+import tap_lms.tap_app 
 
 
 app_name = "tap_lms"

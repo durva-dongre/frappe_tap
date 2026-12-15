@@ -29,6 +29,9 @@
   "jwt_column_break",
   "phone_token_ttl_seconds",
   "upload_put_url_ttl_seconds",
+  "school_section",
+  "current_academic_year",
+  "school_token_ttl_seconds",
   "system_section",
   "config_cache_ttl_seconds",
   "db_retry_attempts",
@@ -216,6 +219,24 @@
    "description": "How long a student has to finish an upload after requesting one. 10 minutes by default."
   },
   {
+   "fieldname": "school_section",
+   "fieldtype": "Section Break",
+   "label": "School Login"
+  },
+  {
+   "fieldname": "current_academic_year",
+   "fieldtype": "Data",
+   "label": "Current Academic Year",
+   "description": "e.g. '2026-27'. Scopes Class uniqueness, class listing, and the student-already-in-a-class check for the school login flow. No default on purpose -- unconfigured must fail loudly, not silently scope against an empty string."
+  },
+  {
+   "default": "2592000",
+   "fieldname": "school_token_ttl_seconds",
+   "fieldtype": "Int",
+   "label": "School Token TTL (seconds)",
+   "description": "TTL for the school_token minted by school.resolve. Default 2592000 = 30 days."
+  },
+  {
    "fieldname": "system_section",
    "fieldtype": "Section Break",
    "label": "System"
@@ -387,7 +408,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-11-14 00:00:00.000000",
+ "modified": "2026-12-15 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Tap Lms",
  "name": "Shared Settings",

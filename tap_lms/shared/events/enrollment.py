@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import frappe
 
-from shared.errors import InvalidInput, NotFound, StudentNotFound
-from shared.progress.unit_progress import find_unit_progress_row_by_name_global, infer_last_activity_type
+from tap_lms.shared.errors import InvalidInput, NotFound, StudentNotFound
+from tap_lms.shared.progress.unit_progress import find_unit_progress_row_by_name_global, infer_last_activity_type
 
 
 def _get_student_doc(student_id: str):

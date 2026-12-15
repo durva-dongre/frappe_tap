@@ -148,18 +148,18 @@ from __future__ import annotations
 
 import frappe
 
-from shared.errors import CapReached, InvalidInput, NotFound
-from shared.enrollment.active_batch import get_active_program_enrollment_name
-from shared.progress.unit_progress import get_or_create_unit_progress_row, recompute_unit_status
-from shared.progress.rewards import (
+from tap_lms.shared.errors import CapReached, InvalidInput, NotFound
+from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment_name
+from tap_lms.shared.progress.unit_progress import get_or_create_unit_progress_row, recompute_unit_status
+from tap_lms.shared.progress.rewards import (
     award_points,
     points_for_submission_first_attempt,
     max_submission_attempts,
     max_submissions_per_week,
 )
-from shared.submission.locks import lock_program_enrollment_row
-from shared.submission.object_naming import parse_object_key, resolve_wire_submission_id
-from shared.db_retry import with_serialization_retry
+from tap_lms.shared.submission.locks import lock_program_enrollment_row
+from tap_lms.shared.submission.object_naming import parse_object_key, resolve_wire_submission_id
+from tap_lms.shared.db_retry import with_serialization_retry
 
 # Narrow, DB-driver-level exception classes that genuinely indicate "this
 # table/column doesn't exist" (a schema mismatch) -- as opposed to any other
@@ -462,7 +462,7 @@ def _resolve_row_for_context(pe, student_id: str, unit: str, context: str, creat
     context == "program" with create_if_missing=False and no existing row.
     """
     if context == "event":
-        from shared.progress.activities import _resolve_event_unit_progress_row
+        from tap_lms.shared.progress.activities import _resolve_event_unit_progress_row
         owning_doc, row = _resolve_event_unit_progress_row(pe, student_id, unit)
         return owning_doc, row
 
@@ -784,7 +784,7 @@ def submit_artwork(student_id: str, assignment_id: str, submission_url: str, obj
     # a real name (which only happens once its parent doc is saved).
     if owning_doc is not pe:
         owning_doc.save(ignore_permissions=True)
-        from shared.progress.activities import _finalize_event_enrollment_pointer
+        from tap_lms.shared.progress.activities import _finalize_event_enrollment_pointer
         _finalize_event_enrollment_pointer(row)
 
     pe.save(ignore_permissions=True)

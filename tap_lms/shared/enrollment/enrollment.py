@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import frappe
 
-from shared.db_retry import run_sql_one, with_serialization_retry
-from shared.errors import ValidationFailed
+from tap_lms.shared.db_retry import run_sql_one, with_serialization_retry
+from tap_lms.shared.errors import ValidationFailed
 
 # "completed" is a legal target from every non-terminal status except
 # "dropped" (active/paused/no_activity/manual can all reach it). This

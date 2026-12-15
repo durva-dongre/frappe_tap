@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import frappe
 
-from shared.jobs._log import log_job_run
-from shared.jobs import event_daily_sweep, student_weekly_reset, gallery_promotion_sweep, analytics_daily
-from shared.config.secrets_cache import get_shared_logs_retention_days
+from tap_lms.shared.jobs._log import log_job_run
+from tap_lms.shared.jobs import event_daily_sweep, student_weekly_reset, gallery_promotion_sweep, analytics_daily
+from tap_lms.shared.config.secrets_cache import get_shared_logs_retention_days
 
 try:
     from zoneinfo import ZoneInfo
@@ -74,7 +74,7 @@ def run() -> dict:
     # ── 3. Rebuild events index, only if step 1 closed anything ─────────
     if events_closed > 0:
         try:
-            from shared.export.event_exporter import rebuild_events_index
+            from tap_lms.shared.export.event_exporter import rebuild_events_index
             rebuild_events_index()
         except Exception as exc:
             notes.append(f"rebuild_events_index failed: {exc}")

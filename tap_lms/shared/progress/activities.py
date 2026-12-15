@@ -5,18 +5,18 @@ from typing import Any
 
 import frappe
 
-from shared.errors import CapReached, InvalidInput, NotFound
-from shared.progress.unit_progress import (
+from tap_lms.shared.errors import CapReached, InvalidInput, NotFound
+from tap_lms.shared.progress.unit_progress import (
     get_or_create_unit_progress_row,
     recompute_unit_status,
     find_unit_progress_row_by_name_global,
 )
-from shared.progress.rewards import award_points, points_for_video, points_per_quiz_correct
-from shared.enrollment.unit_rotation import advance_to_next_unit, get_ordered_units_for_course_level, is_course_complete, next_unit_for
-from shared.enrollment.enrollment import mark_course_completed, activate_if_inactive
-from shared.submission.lifecycle import require_video_done as _require_video_done
-from shared.submission.locks import lock_program_enrollment_row
-from shared.db_retry import with_serialization_retry
+from tap_lms.shared.progress.rewards import award_points, points_for_video, points_per_quiz_correct
+from tap_lms.shared.enrollment.unit_rotation import advance_to_next_unit, get_ordered_units_for_course_level, is_course_complete, next_unit_for
+from tap_lms.shared.enrollment.enrollment import mark_course_completed, activate_if_inactive
+from tap_lms.shared.submission.lifecycle import require_video_done as _require_video_done
+from tap_lms.shared.submission.locks import lock_program_enrollment_row
+from tap_lms.shared.db_retry import with_serialization_retry
 
 
 def _validate_program_sequence(program_enrollment_doc, unit_id: str) -> None:

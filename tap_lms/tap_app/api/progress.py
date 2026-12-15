@@ -47,14 +47,14 @@ from __future__ import annotations
 import frappe
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.enrollment.active_batch import get_active_program_enrollment
-from shared.errors import InvalidInput
-from shared.progress.activities import (
+from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment
+from tap_lms.shared.errors import InvalidInput
+from tap_lms.shared.progress.activities import (
     submit_video_watched as _submit_video_watched,
     submit_quiz as _submit_quiz,
     _finalize_event_enrollment_pointer,
 )
-from shared.profile.sync import get_sync_payload, get_last_submission_payload
+from tap_lms.shared.profile.sync import get_sync_payload, get_last_submission_payload
 
 
 def _require_course_not_completed_for_program_write(pe, context: str) -> None:

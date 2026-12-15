@@ -6,12 +6,12 @@ import time
 import frappe
 import requests
 
-from shared.config.secrets_cache import (
+from tap_lms.shared.config.secrets_cache import (
     get_worker_internal_api_url,
     get_worker_internal_secret,
     get_worker_internal_api_timeout_seconds,
 )
-from shared.submission.object_naming import resolve_wire_submission_id, sanitize_key_segment, sanitize_scope_value
+from tap_lms.shared.submission.object_naming import resolve_wire_submission_id, sanitize_key_segment, sanitize_scope_value
 
 # Must match the Worker's FIELD_PATTERNS.submission_id exactly
 # (worker/src/storage/keys.ts): /^[a-z2-7]{6,16}$/ -- lowercase base32, the

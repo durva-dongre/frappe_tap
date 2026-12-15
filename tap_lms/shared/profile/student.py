@@ -36,8 +36,8 @@ from __future__ import annotations
 
 import frappe
 
-from shared.errors import StudentNotFound, InvalidInput
-from shared.submission.object_naming import normalize_assignment_id_for_scope
+from tap_lms.shared.errors import StudentNotFound, InvalidInput
+from tap_lms.shared.submission.object_naming import normalize_assignment_id_for_scope
 
 
 def _resolve_language_doc_by_code(language_code: str) -> str:
@@ -215,9 +215,9 @@ def get_profile_scope(student_id: str) -> dict:
 
     assignment_id = None
     try:
-        from shared.enrollment.active_batch import get_active_program_enrollment
-        from shared.enrollment.unit_rotation import next_unit_for
-        from shared.progress.unit_progress import resolve_current_unit_for_track
+        from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment
+        from tap_lms.shared.enrollment.unit_rotation import next_unit_for
+        from tap_lms.shared.progress.unit_progress import resolve_current_unit_for_track
 
         pe = get_active_program_enrollment(student_id)
         current_unit = resolve_current_unit_for_track(pe, "program", fallback_resolver=next_unit_for)

@@ -31,14 +31,14 @@ from typing import Optional, TypedDict
 
 import frappe
 
-from shared.config.secrets_cache import (
+from tap_lms.shared.config.secrets_cache import (
     get_gcs_credentials,
     get_r2_credentials,
     get_r2_sweep_batch_size,
     get_gallery_index_chunk_size,
     get_gallery_sweep_lookback_days,
 )
-from shared.submission.object_naming import (
+from tap_lms.shared.submission.object_naming import (
     build_object_key,
     extract_gcs_bucket_and_key,
     normalize_assignment_id_for_scope,
@@ -47,13 +47,13 @@ from shared.submission.object_naming import (
     submission_type_from_ext,
     resolve_wire_submission_id,
 )
-from shared.submission.status import is_submission_complete
-from shared.progress.unit_progress import find_unit_progress_row_for_submission
-from shared.storage.gallery_promotion import (
+from tap_lms.shared.submission.status import is_submission_complete
+from tap_lms.shared.progress.unit_progress import find_unit_progress_row_for_submission
+from tap_lms.shared.storage.gallery_promotion import (
     notify_worker_gallery_index_batch,
     fetch_worker_known_submission_ids,
 )
-from shared.jobs._log import log_job_run
+from tap_lms.shared.jobs._log import log_job_run
 
 _GCS_DOWNLOAD_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only"
 _GCS_API_TIMEOUT_SECONDS = 30
@@ -379,7 +379,7 @@ def run_sweep() -> dict:
 
 
 def run() -> dict:
-    from shared.config.secrets_cache import get_r2_sweep_enabled
+    from tap_lms.shared.config.secrets_cache import get_r2_sweep_enabled
 
     started = frappe.utils.now_datetime()
 

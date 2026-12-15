@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from shared.db_retry import run_sql_all, run_sql_one
+from tap_lms.shared.db_retry import run_sql_all, run_sql_one
 
 
 def _phone_variants(phone: str) -> list[str]:

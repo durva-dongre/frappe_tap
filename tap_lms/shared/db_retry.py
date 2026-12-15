@@ -53,7 +53,7 @@ from typing import Callable, Optional, TypeVar
 
 import frappe
 
-from shared.config.secrets_cache import get_db_retry_settings
+from tap_lms.shared.config.secrets_cache import get_db_retry_settings
 
 T = TypeVar("T")
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.auth.roster import get_students_for_phone, student_belongs_to_phone
-from shared.profile.sync import get_profile_select_payload
-from shared.errors import StudentNotFound
+from tap_lms.shared.auth.roster import get_students_for_phone, student_belongs_to_phone
+from tap_lms.shared.profile.sync import get_profile_select_payload
+from tap_lms.shared.errors import StudentNotFound
 
 # NOTE: mint_magic_link used to live here. It has been MOVED to
 # tap_lms/shared/internal/magic_link.py (mint_magic_link +

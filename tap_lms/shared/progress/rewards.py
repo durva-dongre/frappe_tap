@@ -117,8 +117,8 @@ from __future__ import annotations
 
 import frappe
 
-from shared.config.settings_cache import get_shared_settings
-from shared.enrollment.active_batch import PROGRAM_ENROLLMENT_TABLE
+from tap_lms.shared.config.settings_cache import get_shared_settings
+from tap_lms.shared.enrollment.active_batch import PROGRAM_ENROLLMENT_TABLE
 
 # Hardcoded fallbacks, used ONLY when the Shared Settings singleton has never
 # been saved since a field was added (see module docstring). These mirror

@@ -69,7 +69,7 @@ def on_event_campaign_update(doc, method=None) -> None:
 
 
 def _put_r2_json(key: str, data: dict) -> None:
-    from shared.config.secrets_cache import get_r2_credentials
+    from tap_lms.shared.config.secrets_cache import get_r2_credentials
     import boto3
 
     creds = get_r2_credentials()

@@ -149,16 +149,16 @@ from __future__ import annotations
 import frappe
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.submission.lifecycle import check_attempt_cap as _check_attempt_cap
-from shared.submission.lifecycle import submit_artwork as _submit_artwork
-from shared.config.secrets_cache import get_gcs_credentials
-from shared.progress.unit_progress import (
+from tap_lms.shared.submission.lifecycle import check_attempt_cap as _check_attempt_cap
+from tap_lms.shared.submission.lifecycle import submit_artwork as _submit_artwork
+from tap_lms.shared.config.secrets_cache import get_gcs_credentials
+from tap_lms.shared.progress.unit_progress import (
     attempt_info_for_submission,
     find_unit_progress_row_for_submission,
 )
-from shared.submission.object_naming import resolve_wire_submission_id
-from shared.submission.status import display_result_status, display_submission_status
-from shared.errors import InvalidInput, NotFound
+from tap_lms.shared.submission.object_naming import resolve_wire_submission_id
+from tap_lms.shared.submission.status import display_result_status, display_submission_status
+from tap_lms.shared.errors import InvalidInput, NotFound
 
 
 @tap_app_method

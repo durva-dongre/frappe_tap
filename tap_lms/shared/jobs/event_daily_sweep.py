@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import frappe
 
-from shared.jobs._log import log_job_run
+from tap_lms.shared.jobs._log import log_job_run
 
 
 def expire_overdue_events() -> int:

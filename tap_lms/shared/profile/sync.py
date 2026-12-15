@@ -4,9 +4,9 @@ from datetime import datetime, timedelta
 
 import frappe
 
-from shared.enrollment.active_batch import get_active_program_enrollment
-from shared.enrollment.enrollment import activate_if_inactive, mark_course_completed
-from shared.progress.unit_progress import (
+from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment
+from tap_lms.shared.enrollment.enrollment import activate_if_inactive, mark_course_completed
+from tap_lms.shared.progress.unit_progress import (
     resolve_current_unit_for_track,
     resolve_last_activity_type_for_track,
     attempt_info_for_submission,
@@ -15,17 +15,17 @@ from shared.progress.unit_progress import (
     all_completion_signals_met,
     recompute_unit_status,
 )
-from shared.enrollment.unit_rotation import next_unit_for, is_course_complete
-from shared.progress.rewards import points_for_submission_review_valid, gems_for_submission_review_valid
-from shared.submission.status import (
+from tap_lms.shared.enrollment.unit_rotation import next_unit_for, is_course_complete
+from tap_lms.shared.progress.rewards import points_for_submission_review_valid, gems_for_submission_review_valid
+from tap_lms.shared.submission.status import (
     is_reward_eligible,
     is_submission_complete,
     display_result_status,
     display_submission_status,
 )
-from shared.submission.object_naming import resolve_wire_submission_id
-from shared.profile.student import get_profile_fields
-from shared.db_retry import with_connection_guard
+from tap_lms.shared.submission.object_naming import resolve_wire_submission_id
+from tap_lms.shared.profile.student import get_profile_fields
+from tap_lms.shared.db_retry import with_connection_guard
 
 try:
     from zoneinfo import ZoneInfo
@@ -213,7 +213,7 @@ def _deliver_feedback_and_promote(pe, submission_row) -> dict:
     is actually about to be attached to the response -- i.e. the student
     is genuinely receiving their feedback in this call.
 
-    Never called from shared.internal.magic_link
+    Never called from tap_lms.shared.internal.magic_link
     (mint_magic_link_for_last_submission is a pure read -- see that
     module's docstring) and never called from a sync branch that isn't
     delivering a submission block at all (the plain "changed: false, no

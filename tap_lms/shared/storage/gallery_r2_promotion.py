@@ -6,7 +6,7 @@ follows (guarded by a try/except ImportError, so a deployment without
 this module still runs, just without gallery promotion):
 
     try:
-        from shared.storage.gallery_r2_promotion import promote_submission_media_to_r2
+        from tap_lms.shared.storage.gallery_r2_promotion import promote_submission_media_to_r2
     except ImportError:
         promote_submission_media_to_r2 = None
 
@@ -126,8 +126,8 @@ from typing import Optional, TypedDict
 import frappe
 import requests
 
-from shared.config.secrets_cache import get_gcs_credentials, get_r2_credentials
-from shared.submission.object_naming import (
+from tap_lms.shared.config.secrets_cache import get_gcs_credentials, get_r2_credentials
+from tap_lms.shared.submission.object_naming import (
     build_object_key,
     extract_gcs_bucket_and_key,
     submission_type_from_content_type,

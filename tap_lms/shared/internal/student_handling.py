@@ -713,7 +713,7 @@ def _find_last_submission_for_student(student_id):
     `last_updated_epoch` cutoff (this endpoint always wants the single
     latest submission, regardless of whether a caller has "already seen"
     it)."""
-    from shared.enrollment.active_batch import get_active_program_enrollment_name
+    from tap_lms.shared.enrollment.active_batch import get_active_program_enrollment_name
 
     pe_name = get_active_program_enrollment_name(student_id)
 
@@ -788,8 +788,8 @@ def set_last_submission_validity(student_ids, validity):
             ]
         }
     """
-    from shared.submission.review_result import handle_review_result
-    from shared.errors import SharedError
+    from tap_lms.shared.submission.review_result import handle_review_result
+    from tap_lms.shared.errors import SharedError
 
     student_ids = _as_list(student_ids)
     validity = cstr(validity).strip().lower()
@@ -855,7 +855,7 @@ def set_last_submission_validity(student_ids, validity):
 
 
 def _set_one_students_last_submission_validity(student_id, validity, field_values):
-    from shared.submission.review_result import handle_review_result
+    from tap_lms.shared.submission.review_result import handle_review_result
 
     if not student_id:
         frappe.throw("student id is required")

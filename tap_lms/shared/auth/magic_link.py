@@ -6,7 +6,7 @@ import os
 import struct
 import time
 
-from shared.errors import InvalidInput
+from tap_lms.shared.errors import InvalidInput
 
 DEST_TYPE_BYTE = {"home": 0, "feedback": 1, "submit": 2, "later": 3, "gallery": 4}
 _VALID_DEST_TYPES = frozenset(DEST_TYPE_BYTE.keys())

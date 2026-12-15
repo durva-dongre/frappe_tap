@@ -1,3 +1,4 @@
+
 """
 shared/errors.py
 
@@ -102,3 +103,13 @@ class ValidationFailed(InvalidInput):
 
     def __init__(self, message: str, error_code: str = "invalid_input"):
         super().__init__(message, error_code)
+
+
+class SchoolNotFound(SharedError):
+    """404 -- raised by shared.auth.school.school.resolve_school when the
+    school_id a student typed does not match any School row."""
+    http_status = 404
+    code = "school_not_found"
+
+    def __init__(self, message: str = "School not found"):
+        super().__init__(message)

@@ -2,19 +2,19 @@ from __future__ import annotations
 
 import frappe
 
-from shared.progress.rewards import (
+from tap_lms.shared.progress.rewards import (
     award_points_by_name,
     award_gems_by_name,
     points_for_submission_review_valid,
     gems_for_submission_review_valid,
 )
-from shared.progress.unit_progress import (
+from tap_lms.shared.progress.unit_progress import (
     find_unit_progress_row_for_submission,
     recompute_unit_status_by_name,
 )
-from shared.enrollment.unit_rotation import is_course_complete, next_unit_for
-from shared.enrollment.enrollment import mark_course_completed
-from shared.submission.status import is_reward_eligible, is_submission_complete, is_reward_eligible_and_valid
+from tap_lms.shared.enrollment.unit_rotation import is_course_complete, next_unit_for
+from tap_lms.shared.enrollment.enrollment import mark_course_completed
+from tap_lms.shared.submission.status import is_reward_eligible, is_submission_complete, is_reward_eligible_and_valid
 
 _PROGRAM_ENROLLMENT_TABLE = "tabProgramEnrollment"
 _PROGRAM_ENROLLMENT_DOCTYPE = "ProgramEnrollment"
@@ -51,7 +51,7 @@ def _activate_enrollment_if_inactive(program_enrollment_name: str) -> None:
     doc. No-op for active/paused/manual/completed/dropped -- matches
     activate_if_inactive's own contract exactly (it never touches those
     statuses)."""
-    from shared.enrollment.enrollment import activate_if_inactive
+    from tap_lms.shared.enrollment.enrollment import activate_if_inactive
     pe_doc = frappe.get_doc(_PROGRAM_ENROLLMENT_DOCTYPE, program_enrollment_name)
     if activate_if_inactive(pe_doc):
         frappe.db.set_value(

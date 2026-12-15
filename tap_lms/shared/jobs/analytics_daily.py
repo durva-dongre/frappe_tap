@@ -28,20 +28,20 @@ from datetime import date, datetime, timedelta
 import frappe
 import requests
 
-from shared.config.secrets_cache import (
+from tap_lms.shared.config.secrets_cache import (
     get_analytics_apps_script_url,
     get_analytics_apps_script_shared_secret,
     get_analytics_sheet_tab_name,
     get_worker_internal_api_timeout_seconds,
 )
-from shared.progress.rewards import (
+from tap_lms.shared.progress.rewards import (
     points_for_video,
     points_per_quiz_correct,
     points_for_submission_first_attempt,
     points_for_submission_review_valid,
     gems_for_submission_review_valid,
 )
-from shared.jobs._log import log_job_run
+from tap_lms.shared.jobs._log import log_job_run
 
 try:
     from zoneinfo import ZoneInfo

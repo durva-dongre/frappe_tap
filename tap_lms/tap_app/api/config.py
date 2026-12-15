@@ -41,7 +41,7 @@ from __future__ import annotations
 import frappe
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.progress.rewards import (
+from tap_lms.shared.progress.rewards import (
     points_for_video,
     points_per_quiz_correct,
     points_for_submission_first_attempt,

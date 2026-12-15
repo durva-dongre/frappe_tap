@@ -3,8 +3,8 @@ from __future__ import annotations
 import frappe
 
 from tap_lms.tap_app.api import tap_app_method
-from shared.errors import NotFound
-from shared.submission.review_result import handle_review_result
+from tap_lms.shared.errors import NotFound
+from tap_lms.shared.submission.review_result import handle_review_result
 
 
 @tap_app_method

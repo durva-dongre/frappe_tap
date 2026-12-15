@@ -5,8 +5,8 @@ import uuid
 
 import jwt
 
-from shared.config.secrets_cache import get_jwt_secret, get_jwt_algorithm, get_phone_token_ttl_seconds
-from shared.errors import Unauthorized
+from tap_lms.shared.config.secrets_cache import get_jwt_secret, get_jwt_algorithm, get_phone_token_ttl_seconds
+from tap_lms.shared.errors import Unauthorized
 
 # One token type in this module: phone-scoped. No student-scoped token, no
 # session layer, no server-side registry -- verification is pure

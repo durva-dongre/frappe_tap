@@ -15,7 +15,7 @@ from frappe.model.document import Document
 # frappe.desk.form.save.savedocs -> Document.save -> this file's on_update
 # directly, with no prior import of tap_app.api anywhere in that call
 # chain, so relying on tap_app/api/__init__.py's patch here would leave
-# `from shared.config.settings_cache import invalidate_config_cache` raising
+# `from tap_lms.shared.config.settings_cache import invalidate_config_cache` raising
 # ModuleNotFoundError on every save made from the desk UI, a bench console
 # session, or a migration -- any process that never happens to import
 # tap_app.api first. This file must therefore ensure `shared` is importable
@@ -35,5 +35,5 @@ if _APP_ROOT not in sys.path:
 
 class SharedSettings(Document):
     def on_update(self):
-        from shared.config.settings_cache import invalidate_config_cache
+        from tap_lms.shared.config.settings_cache import invalidate_config_cache
         invalidate_config_cache()

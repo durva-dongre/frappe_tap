@@ -1,11 +1,10 @@
-# Copyright (c) 2026, Techt4dev and contributors
-# For license information, please see license.txt
-
 import secrets
 import string
 
 import frappe
 from frappe.model.document import Document
+
+from tap_lms.shared.config.secrets_cache import get_current_academic_year
 
 # Random, non-sequential, collision-checked class id.
 # (Consider excluding visually ambiguous characters like 0/O, 1/I later,
@@ -25,6 +24,8 @@ class Class(Document):
         frappe.throw("Unable to allocate Class ID after 20 attempts")
 
     def validate(self):
+        if not self.academic_year:
+            self.academic_year = get_current_academic_year()
         self.validate_unique_active_section()
         self.validate_monitor_in_roster()
 
@@ -37,13 +38,15 @@ class Class(Document):
                 "school": self.school,
                 "grade": self.grade,
                 "division": self.division,
+                "academic_year": self.academic_year,
                 "active": 1,
                 "name": ["!=", self.name],
             },
         )
         if clash:
             frappe.throw(
-                f"An active class already exists for {self.school} / Grade {self.grade} / {self.division}"
+                f"An active class already exists for {self.school} / Grade {self.grade} / "
+                f"{self.division} / {self.academic_year}"
             )
 
     def validate_monitor_in_roster(self):
