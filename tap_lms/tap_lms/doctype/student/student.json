@@ -37,6 +37,7 @@
   "organization_column_break",
   "shared_users",
   "whatsapp_consent",
+  "consent_status",
   "enrollment_section",
   "enrollment",
   "preferences_section",
@@ -199,6 +200,13 @@
    "label": "WhatsApp Consent"
   },
   {
+   "default": "Not Requested",
+   "fieldname": "consent_status",
+   "fieldtype": "Select",
+   "label": "Consent Status",
+   "options": "Not Requested\nPending\nGranted\nDeclined"
+  },
+  {
    "fieldname": "enrollment_section",
    "fieldtype": "Section Break",
    "label": "Enrollment"
@@ -302,7 +310,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-02 00:00:00.000000",
+ "modified": "2026-12-15 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Tap Lms",
  "name": "Student",

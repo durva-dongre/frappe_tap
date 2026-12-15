@@ -1,0 +1,54 @@
+# Copyright (c) 2026, Techt4dev and contributors
+# For license information, please see license.txt
+
+import secrets
+import string
+
+import frappe
+from frappe.model.document import Document
+
+# Random, non-sequential, collision-checked class id.
+# (Consider excluding visually ambiguous characters like 0/O, 1/I later,
+# if this code is ever shown directly to humans to type.)
+ALPHABET = string.ascii_uppercase + string.digits
+CLASS_ID_LENGTH = 6
+MAX_AUTONAME_ATTEMPTS = 20
+
+
+class Class(Document):
+    def autoname(self):
+        for _ in range(MAX_AUTONAME_ATTEMPTS):
+            candidate = "".join(secrets.choice(ALPHABET) for _ in range(CLASS_ID_LENGTH))
+            if not frappe.db.exists("Class", candidate):
+                self.name = candidate
+                return
+        frappe.throw("Unable to allocate Class ID after 20 attempts")
+
+    def validate(self):
+        self.validate_unique_active_section()
+        self.validate_monitor_in_roster()
+
+    def validate_unique_active_section(self):
+        if not self.active:
+            return
+        clash = frappe.db.exists(
+            "Class",
+            {
+                "school": self.school,
+                "grade": self.grade,
+                "division": self.division,
+                "active": 1,
+                "name": ["!=", self.name],
+            },
+        )
+        if clash:
+            frappe.throw(
+                f"An active class already exists for {self.school} / Grade {self.grade} / {self.division}"
+            )
+
+    def validate_monitor_in_roster(self):
+        if not self.monitor:
+            return
+        roster_student_names = {row.student for row in self.students}
+        if self.monitor not in roster_student_names:
+            frappe.throw("Monitor must be a student already present in this class's roster")
