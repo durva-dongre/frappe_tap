@@ -196,10 +196,29 @@ def _join_first_names(first_names: list[str]) -> str:
     Empty-string entries (from _first_name_from_full_name on a blank
     name) are dropped before joining, so a sibling with no resolvable
     name never leaves a stray ", ," or a lone "&" in the output.
+
+    DEDUPLICATION (this revision): names are also de-duplicated,
+    case-insensitively, before joining -- ["Om", "Om"] -> "Om", not
+    "Om & Om". Order is preserved (first occurrence wins) and the
+    first-seen casing is what's kept. This guards against exactly one
+    real student ending up greeted as if they were two siblings merely
+    because get_students_for_phone returned more than one Student row
+    sharing the same phone and the same first name (e.g. a duplicate
+    roster row, or two Student docs for the same child) -- a data-layer
+    issue this function can't fix, but shouldn't surface as a
+    doubled-up "A & A" greeting either.
     """
     names = [n for n in first_names if n]
     if not names:
         return ""
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for n in names:
+        key = n.casefold()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(n)
+    names = deduped
     if len(names) == 1:
         return names[0]
     return ", ".join(names[:-1]) + " & " + names[-1]
