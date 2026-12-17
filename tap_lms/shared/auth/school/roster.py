@@ -14,11 +14,11 @@ def find_name_in_class(class_id: str, name_query: str) -> list[dict]:
     roster (Class.students -> Class Student -> Student), not over the
     whole school.
 
-    UNUSED by api/school.py as of the course-on-class / denormalized-
-    roster revision -- kept here untouched, on purpose, as a rollback
-    safety net and for a possible future "search whole school" UI
-    option (see get_class_roster_denormalized below, which replaces
-    this for the current flow).
+    UNUSED by api/school.py directly -- search_students (below) now
+    calls this as its first step instead of api/school.py calling it
+    on its own. Kept as its own function, untouched, since
+    create_and_join_class / a future "search whole school" UI option
+    may still want it standalone.
 
     Returns [{"student_id":..., "display_name":...}, ...].
 
@@ -56,14 +56,17 @@ def find_name_in_class(class_id: str, name_query: str) -> list[dict]:
 def find_student_in_school(school: str, grade: str, name_query: str) -> list[dict]:
     """Fuzzy search over Student rows scoped to (school_id, grade) only.
 
-    UNUSED by api/school.py as of the course-on-class / denormalized-
-    roster revision -- kept here untouched, same reasoning as
-    find_name_in_class above.
+    UNUSED by api/school.py directly as of this revision -- superseded
+    for the exposed flow by search_across_school (below), which adds
+    the "not already in an active class this year" exclusion this
+    function deliberately does NOT apply (see its own docstring). Kept
+    here untouched for any caller that genuinely wants the broader,
+    unfiltered set (e.g. an admin tool).
 
-    Does NOT filter by division (deliberately) and does NOT filter out
-    students already in some OTHER class -- that check happens
-    separately, only once a specific student is CONFIRMED (see
-    assert_student_not_in_another_class below), not during search."""
+    Does NOT filter out students already in some OTHER class -- that
+    check happens separately, only once a specific student is CONFIRMED
+    (see assert_student_not_in_another_class below), not during
+    search."""
     if not school:
         raise InvalidInput("school is required")
     if not grade:
@@ -85,6 +88,105 @@ def find_student_in_school(school: str, grade: str, name_query: str) -> list[dic
         as_dict=True,
     )
     return [{"student_id": r["name"], "display_name": r["name1"]} for r in rows]
+
+
+def search_across_school(school: str, grade: str, name_query: str, exclude_class_id: str) -> list[dict]:
+    """Fuzzy search over Student rows scoped to (school_id, grade),
+    EXCLUDING any student already on the roster of an ACTIVE Class for
+    the CURRENT academic year (exclude_class_id's own roster included --
+    a student already confirmed on exclude_class_id itself is, by
+    definition, already found via the class-roster step and should not
+    also show up as an "add from elsewhere" candidate).
+
+    This is the function search_students (below) calls for its
+    fallback step. It differs from find_student_in_school on purpose:
+    find_student_in_school returns every name match in (school, grade)
+    regardless of whether they're already in some other class this
+    year, which made sense for the old flow where confirming via
+    "school_search" ran assert_student_not_in_another_class and simply
+    BLOCKED with a conflict error after the fact. For this "search
+    across class" fallback, blocking after the fact is the wrong UX --
+    a student who's already on another active class's roster shouldn't
+    appear in these results at all, since they are not a valid "add to
+    this class" candidate. The exclusion is done here, at search time,
+    with one extra JOIN/NOT EXISTS, rather than leaving every such row
+    in the list only to have confirm() reject it a step later.
+
+    Requires pg_trgm, same as find_name_in_class / find_student_in_school.
+    """
+    if not school:
+        raise InvalidInput("school is required")
+    if not grade:
+        raise InvalidInput("grade is required")
+    if not name_query or not str(name_query).strip():
+        raise InvalidInput("name_query is required")
+    if not exclude_class_id:
+        raise InvalidInput("exclude_class_id is required")
+
+    academic_year = get_current_academic_year()
+    rows = frappe.db.sql(
+        """
+        SELECT s.name, s.name1
+          FROM "tabStudent" s
+         WHERE s.school_id = %(school)s
+           AND s.grade = %(grade)s
+           AND s.name1 %% %(name_query)s
+           AND NOT EXISTS (
+                SELECT 1
+                  FROM "tabClass Student" cs
+                  JOIN "tabClass" c ON c.name = cs.parent
+                 WHERE cs.student = s.name
+                   AND c.academic_year = %(academic_year)s
+                   AND c.active = 1
+           )
+         ORDER BY similarity(s.name1, %(name_query)s) DESC
+         LIMIT 20
+        """,
+        {
+            "school": school,
+            "grade": str(grade),
+            "name_query": name_query,
+            "academic_year": academic_year,
+        },
+        as_dict=True,
+    )
+    return [{"student_id": r["name"], "display_name": r["name1"]} for r in rows]
+
+
+def search_students(class_id: str, school: str, grade: str, name_query: str) -> dict:
+    """Single search entry point combining both steps, in order:
+
+      1. "class_roster" -- find_name_in_class(class_id, name_query).
+         These are students already confirmed to be on class_id's own
+         roster, same as a get_class_roster_denormalized row would be --
+         join_class treats this found_via as an idempotent no-op join,
+         no conflict check.
+      2. "school_search" -- IF (and only if) step 1 returns NO rows,
+         search_across_school(school, grade, name_query, class_id).
+         These are students elsewhere in the school/grade who are NOT
+         currently on ANY active class's roster this academic year --
+         i.e. genuinely available to be added to this class. join_class
+         still runs assert_student_not_in_another_class for this
+         found_via, which will now always pass for rows returned here
+         (the exclusion already happened at search time) -- the guard
+         stays in join_class as defense in depth against a race (a
+         student getting added to another class between this search and
+         the confirm call), not as the primary filter.
+
+    Returns {"results": [...], "found_via": "class_roster" | "school_search"},
+    so the caller knows, without inspecting the list itself, which
+    found_via to pass back into confirm(). "found_via" is "class_roster"
+    even when step 1's list is empty but step 2 was never reached for
+    some other reason -- in practice step 2 only runs when step 1 is
+    empty, so an empty class_roster result and a non-empty school_search
+    result never coexist in one response.
+    """
+    class_rows = find_name_in_class(class_id, name_query)
+    if class_rows:
+        return {"results": class_rows, "found_via": "class_roster"}
+
+    school_rows = search_across_school(school, grade, name_query, class_id)
+    return {"results": school_rows, "found_via": "school_search"}
 
 
 def _phone_last2(phone: str | None) -> str:
@@ -184,17 +286,20 @@ def join_class(class_id: str, student_id: str, found_via: str) -> dict:
 
     found_via:
       - "class_roster": student was found directly on the chosen
-        class's own roster (via get_class_roster_denormalized). Already
-        there by construction, so this is an idempotent no-op join --
-        still runs through the same code path as "school_search" so
-        callers have one shape to handle either way. No conflict check
-        needed/run.
+        class's own roster (via get_class_roster_denormalized, or
+        search_students' step 1). Already there by construction, so
+        this is an idempotent no-op join -- still runs through the
+        same code path as "school_search" so callers have one shape to
+        handle either way. No conflict check needed/run.
       - "school_search": student was found via a broader school+grade
-        search (find_student_in_school -- currently unused by
-        api/school.py, kept for a future caller). Runs
-        assert_student_not_in_another_class FIRST -- raises
+        search (search_students' step 2 / find_student_in_school).
+        Runs assert_student_not_in_another_class FIRST -- raises
         ConflictError if they're already elsewhere this year. Only once
-        that passes does this append a Class Student row.
+        that passes does this append a Class Student row. For rows
+        returned by search_students specifically, this should always
+        pass (the exclusion already happened at search time) -- the
+        check here is defense in depth against a race between search
+        and confirm, not the primary filter.
 
     Returns {"student_id":..., "class_id":..., "already_in_class": bool}.
     """
