@@ -39,6 +39,33 @@ alongside them via _flat_link_fields. If a sibling slot doesn't exist
 response -- never present with blank/empty-string values -- so a
 template that only ever gets used for the matching sibling_count branch
 never sees a half-filled slot.
+
+STATUS DISPLAY LABELS (this revision -- see "STATUS DISPLAY TEXT" below)
+-----------------------------------------------------------------------
+Earlier revisions rendered "status" as the plain classification word
+plus a trailing emoji (e.g. "invalid ⚠️"), deliberately keeping the
+plain word first and unchanged so an existing WhatsApp/Glific flow
+switch keyed on "has any word: valid / invalid / pending" would keep
+matching exactly as before.
+
+THIS revision replaces that with wholly different, friendlier display
+text instead of appending to the plain word:
+
+    valid   -> "Pass 🎉"
+    invalid -> "Reshare work 💪"
+    pending -> unchanged, still "pending ⏳" (no replacement text was
+               given for this one, so it keeps the previous
+               word-plus-emoji form)
+
+IMPORTANT / BREAKING CHANGE: "Pass 🎉" and "Reshare work 💪" do NOT
+contain the literal words "valid" or "invalid" anywhere in them. Any
+downstream Glific flow node that switches on the `status` field
+containing the word "valid" or "invalid" will STOP matching once this
+ships, for exactly those two classifications, and will need to be
+repointed at the new literal strings ("Pass 🎉" / "Reshare work 💪") or,
+better, at a separate unrendered classification field if one is ever
+added. Nothing else in this module (routing, `mode`, `sibling_count`,
+minting, `links` contents other than this one field) is affected.
 """
 
 from __future__ import annotations
@@ -77,36 +104,48 @@ _FALLBACK_SUBMISSION_NAME = "your assignment"
 # docstring, "INVITE_NAME (this revision)".
 _FALLBACK_INVITE_NAME = "champ"
 
-# STATUS -> EMOJI: mint_magic_link_for_last_submission's "status" field
-# is rendered as one of these emoji directly, instead of the plain word
-# "valid"/"invalid"/"pending" -- see that function's own docstring,
-# "STATUS AS EMOJI". HSM templates have no conditional logic of their
-# own, so this mapping has to happen here, on the backend, rather than in
-# the WhatsApp/Glific flow.
-_STATUS_EMOJI = {
-    "valid": "✅",
-    "invalid": "⚠️",
-    "pending": "⏳",
+# STATUS -> DISPLAY TEXT: mint_magic_link_for_last_submission's
+# "status" field is rendered as this display text INSTEAD OF the plain
+# classification word -- see module docstring, "STATUS DISPLAY LABELS
+# (this revision)". HSM templates have no conditional logic of their
+# own, so this mapping has to happen here, on the backend, rather than
+# in the WhatsApp/Glific flow.
+#
+# NOTE: unlike the prior revision's _STATUS_EMOJI (word + trailing
+# emoji, plain word preserved), "valid" and "invalid" here are fully
+# REPLACED by new text that does not contain the original word at all.
+# "pending" keeps its previous word-plus-emoji form since no replacement
+# text was specified for it.
+_STATUS_DISPLAY = {
+    "valid": "Pass 🎉",
+    "invalid": "Reshare work 💪",
+    "pending": "pending ⏳",
 }
 
 
 
 
 def _status_with_emoji(status: str) -> str:
-    """Appends the display emoji (see _STATUS_EMOJI) AFTER the plain
-    status word itself, e.g. "invalid" -> "invalid ⚠️", rather than
-    replacing it -- the plain word stays first and unchanged so any
-    existing matcher keyed off it (e.g. a WhatsApp/Glific flow's "has
-    any word: valid / invalid / pending" switch) keeps matching exactly
-    as before. Falls back to the plain status string alone, with no
-    emoji appended, for any value not in _STATUS_EMOJI (there is
+    """Returns the display text for `status` (see _STATUS_DISPLAY):
+    "Pass 🎉" for "valid", "Reshare work 💪" for "invalid", and
+    "pending ⏳" for "pending". Falls back to the plain status string
+    alone, unchanged, for any value not in _STATUS_DISPLAY (there is
     currently no such value reachable from _classify_submission_status
     for an entry that makes it into `links` -- "not_submitted" never
     reaches this point -- but this still never raises for a future/
     unexpected value, rather than crashing an otherwise-successful
-    mint)."""
-    emoji = _STATUS_EMOJI.get(status)
-    return f"{status} {emoji}" if emoji else status
+    mint).
+
+    NOTE: for "valid"/"invalid" this is a full replacement, not an
+    append -- the returned text no longer contains the original plain
+    word. See module docstring, "STATUS DISPLAY LABELS (this
+    revision)", for why this is a breaking change for any flow switch
+    keyed on those words, and keep the function name (unchanged, for
+    minimal diff against prior revisions) from being misread as still
+    doing a word-plus-emoji append.
+    """
+    display = _STATUS_DISPLAY.get(status)
+    return display if display else status
 
 
 def _append_student_id_param(url: str, student_id: str | None) -> str:
@@ -462,28 +501,31 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
     classification, no enrollment-state side effects, mode computation --
     is UNCHANGED from prior revisions; see those revisions' own
     docstrings for the full worked examples and reasoning. This revision
-    only ADDS flat, hardcoded top-level fields -- see also this module's
-    own top-of-file docstring, "FLAT, HARDCODED TOP-LEVEL FIELD NAMES,
-    NO NESTING AT ALL".)
+    only ADDS flat, hardcoded top-level fields, and changes the
+    "status" display text -- see also this module's own top-of-file
+    docstring, both "FLAT, HARDCODED TOP-LEVEL FIELD NAMES, NO NESTING
+    AT ALL" and "STATUS DISPLAY LABELS (this revision)".)
 
     FIELDS:
 
       - "links" (unchanged array of full per-sibling objects --
         student_id, student_name, first_name, status, submission_name,
         magic_link, magic_link_url, dest_type, dest_id, expires_in --
-        exactly as before. Still present for any caller that wants the
-        full detail or the whole collection at once; Glific's own
-        templates no longer read from this field at all, per below.)
+        exactly as before, EXCEPT that each entry's "status" string now
+        carries the new display text described below instead of the
+        previous word-plus-emoji form. Still present for any caller that
+        wants the full detail or the whole collection at once; Glific's
+        own templates no longer read from this field at all, per below.)
 
       - "mode" / "sibling_count" / "first_names_joined" (unchanged,
         top-level, as before).
 
       - link1_first_name, link1_status, link1_submission_name,
         link1_magic_link_url, link1_dest_id -- and link2_*, link3_* the
-        same way -- are NEW in this revision: flat, top-level,
-        hardcoded-name fields, ONE PER SIBLING, with NO array or nested
-        object involved at all. Built by _flat_link_fields. This is what
-        the Glific flow's templates should now point at (e.g.
+        same way -- are flat, top-level, hardcoded-name fields, ONE PER
+        SIBLING, with NO array or nested object involved at all. Built
+        by _flat_link_fields. This is what the Glific flow's templates
+        should point at (e.g.
         "@results.feedback_check_api.message.link1_status" instead of
         the old "@results.feedback_check_api.message.links.0.status"),
         since neither a JSON array nor a dict keyed by stringified index
@@ -491,15 +533,29 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         module docstring for that history. Absent (not blank) for any
         sibling slot beyond sibling_count.
 
+      - STATUS DISPLAY TEXT (this revision): both the per-sibling
+        "status" field inside `links` and the corresponding flat
+        "link<n>_status" field now read:
+
+            valid   -> "Pass 🎉"
+            invalid -> "Reshare work 💪"
+            pending -> "pending ⏳"   (unchanged)
+
+        This REPLACES the previous word-plus-emoji form ("valid ✅",
+        "invalid ⚠️") rather than appending to it -- see module
+        docstring, "STATUS DISPLAY LABELS (this revision)", for the
+        breaking-change note about any Glific flow switch keyed on the
+        literal words "valid"/"invalid".
+
     Returns on success:
         {
             "ok": True,
             "mode": "single" | "siblings" | "none",
             "sibling_count": <int>,
             "first_names_joined": "<e.g. 'Aarav, Priya & Rohan'>",
-            "links": [ ... unchanged, full per-sibling objects ... ],
+            "links": [ ... unchanged shape, new status text ... ],
             "link1_first_name": "...",        # present iff sibling_count >= 1
-            "link1_status": "valid ✅" | "invalid ⚠️" | "pending ⏳",
+            "link1_status": "Pass 🎉" | "Reshare work 💪" | "pending ⏳",
             "link1_submission_name": "...",
             "link1_magic_link_url": "...",
             "link1_dest_id": "...",
@@ -546,12 +602,12 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
                 "student_id": student_id,
                 "student_name": student_name,
                 "first_name": first_name,
-                # STATUS WITH EMOJI: "status" carries the plain word PLUS
-                # a trailing display emoji, e.g. "invalid ⚠️", rather than
-                # the bare word alone -- see _status_with_emoji's own
-                # docstring. The plain word stays first and unchanged, so
-                # an existing "has any word: valid / invalid / pending"
-                # flow switch keeps matching exactly as before.
+                # STATUS DISPLAY TEXT: "status" now carries the new
+                # display text in place of the plain word -- "Pass 🎉"
+                # for valid, "Reshare work 💪" for invalid, "pending ⏳"
+                # unchanged -- see _status_with_emoji's own docstring
+                # and the module docstring's "STATUS DISPLAY LABELS
+                # (this revision)" section for the breaking-change note.
                 "status": _status_with_emoji(status),
                 "submission_name": _resolve_assignment_name_or_fallback(submission),
                 **link_result,
