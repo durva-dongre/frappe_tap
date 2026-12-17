@@ -4,55 +4,94 @@ tap_lms/tap_app/api/school.py
 Worker-facing endpoints for the school login flow. Thin wrappers only --
 all real logic lives in shared/auth/school/*.
 
-REVISION (this change): confirm() and register_new() now return the SAME
-payload shape the phone/magic-link flow returns after login --
-shared.profile.sync.get_profile_select_payload(student_id) -- instead of
-confirm_student()'s bare {student_id, name1, gender, grade, school_id}
-fields. There is no "siblings"/picker concept in the school-login flow
-(unlike redeem_magic_link, which can return multiple students for one
-phone): once a student is confirmed or newly created here, there is
-exactly one student_id, so this always logs that one student straight
-in, mirroring what shared.auth.login.select_profile already does for the
-phone flow (minus select_profile's own phone-ownership check, which does
-not apply here -- school-login has no phone to check against).
+REVISION (this change, v2):
 
-confirm_student() (shared/auth/school/confirm.py) is left completely
-unchanged and unremoved -- this file simply stops calling it from confirm()
-/ register_new(). join_class / create_and_join_class (shared/auth/school/
-roster.py) are also completely unchanged -- only what gets RETURNED after
-they succeed has changed.
+  - Class now carries a required `course` field (shared/tap_lms/doctype/
+    class/class.json + class.py). Multiple classes can share
+    (school, grade, division) as long as course differs -- e.g. two "7A"
+    classes, one per course. Uniqueness is keyed on
+    (school, grade, division, course, academic_year, active).
 
-REVISION (prior change): Frappe no longer mints or verifies ANY token for
-this flow. Per the latest plan, the Worker's own auth/sessionToken.ts now
-owns all three token kinds ("student", "phone", "school") as
-Worker-signed, Worker-verified JWTs -- consistent with how the
-phone/magic-link flow already works (authHandlers.ts::redeem mints
-phone_token itself; Frappe's redeemMagicLink never returns one). So:
+  - New endpoint: find_class_by_code. Resolves a class code typed
+    directly by the student/device (skips the schoolwide class list
+    entirely), scoped to `school` -- the school the caller's
+    school_token was issued for, same trust model as every other call
+    here. Returns teacher_name and course_name alongside grade/division.
+    Does NOT mint any new token -- reuses the existing school_token.
 
-  - resolve() no longer calls issue_school_token or returns school_token.
-    It returns only {school: <resolved id>, school_name, classes}. The
-    Worker (schoolHandlers.ts::resolve) mints the school_token from the
-    `school` field in this response.
-  - find_name_in_class / find_name_in_school / confirm / register_new are
-    now ordinary @tap_app_method calls (Worker->Frappe session/API-key
-    auth, same as every other FRAPPE_METHODS call) instead of
-    @school_token_method. The Worker itself verifies the school_token on
-    the app->Worker hop (requireSchoolToken in auth/middleware.ts) and
-    forwards the resolved `school` id to Frappe as a plain parameter --
-    exactly like student_id is forwarded for every other
-    requireStudentToken-gated route.
-  - confirm() / register_new() no longer call issue_student_session_token
-    directly. The Worker still mints the real student session token
-    itself (mintStudentToken, the same function the phone/magic-link flow
-    already uses) off this response's own student_id field -- unchanged
-    by this revision; only the REST of the payload alongside student_id
-    has grown to match the full login shape.
+  - list_classes_for_school (via resolve()) now also returns
+    teacher_name and course_name per class.
 
-shared/auth/school/token.py is retired by the prior change (no longer
-imported anywhere) -- Frappe no longer has any JWT-signing code for this
-flow. school_token_method in tap_app/api/__init__.py is likewise unused
-by this file now, but left in place since nothing else in this module
-references it.
+  - find_name_in_class / find_name_in_school are REMOVED from this
+    file's public API surface (no longer exposed as @tap_app_method
+    endpoints) but their implementations in shared/auth/school/roster.py
+    are left completely untouched, per explicit instruction, as a
+    rollback safety net / for a possible future "search whole school"
+    UI option. Nothing in this file imports or calls them any more.
+
+  - New: once a class is resolved (either via resolve()'s schoolwide
+    list, or via the new find_class_by_code), the frontend calls
+    get_class_roster -- a new endpoint wrapping
+    roster.get_class_roster_denormalized -- to get every student
+    currently on that class's roster as flat {student_id, name1,
+    phone_last2} rows. This REPLACES the old search-by-name round trip.
+    No fuzzy matching, no normalization: the frontend matches a typed
+    name + last-2-phone-digits against this list client-side and picks a
+    student_id from it.
+
+  - confirm() is UNCHANGED in its parameter shape (still takes
+    student_id + found_via) -- the roster list above already hands the
+    frontend a student_id next to each name/phone_last2 pair, so by the
+    time confirm() is called the frontend has already resolved its
+    selection to a student_id, same as before. found_via's two values
+    keep their existing meaning (see roster.py docstrings) -- "school_
+    search" still triggers assert_student_not_in_another_class. A lookup
+    from get_class_roster should pass found_via="class_roster" (the
+    roster list IS the class's own roster); "school_search" remains
+    available for any future caller that resolves a student id by some
+    other, broader means and still wants the conflict check to run.
+
+  - confirm() now returns shared.auth.school.confirm.
+    build_school_login_payload(student_id, class_id) instead of calling
+    get_profile_select_payload directly. This wraps the same payload but
+    overwrites course_id/course_name from Class.course -- now the single
+    source of truth for course on this flow, since a student can only
+    ever be on one class (and therefore one course) at a time within an
+    academic year, per assert_student_not_in_another_class's own
+    one-active-class guarantee.
+
+  - register_new is REMOVED from this revision -- the "create a brand
+    new student" flow is dropped from the exposed endpoints for now
+    (product decision), not implemented differently. Its underlying
+    helper, roster.create_and_join_class, is left completely untouched
+    in shared/auth/school/roster.py for the same rollback-safety-net
+    reason find_name_in_class/find_name_in_school are kept: re-adding
+    this endpoint later is a one-line wire-up, not a rewrite. If a
+    request arrives today for a student with no roster match, the
+    frontend has no endpoint to call for that case until this comes
+    back.
+
+  - Class Student (the roster child table) now carries only `student`
+    (a Link) -- its old `student_name` fetched field is dropped. Nothing
+    in this file ever read student_name directly (display names were
+    always resolved via joins in roster.py), so this file is unaffected
+    by that change.
+
+RATE LIMITING: not implemented here, by design -- the Worker owns rate
+limiting for this entire flow (unchanged from before this revision).
+Two endpoints are called out as particularly worth limiting Worker-side:
+  - find_class_by_code: a 6-character class code (ALPHABET = A-Z0-9,
+    CLASS_ID_LENGTH = 6, see class.py::autoname) is 36^6 ~= 2.2 billion
+    combinations -- large, but well within brute-force range for an
+    unthrottled endpoint hit from a single device/IP over time.
+  - resolve: same concern for school codes.
+This file assumes the Worker already enforces per-IP/per-token limits
+on both, as it does today for every other route in this module.
+
+Everything below REVISION (prior change) in the previous version of this
+file's docstring (Worker-owned JWT minting for student/phone/school
+tokens) is unchanged by this revision and not repeated here -- see git
+history for that note if needed.
 """
 
 from __future__ import annotations
@@ -61,25 +100,28 @@ import frappe
 
 from tap_lms.tap_app.api import tap_app_method
 from tap_lms.shared.errors import InvalidInput
-from tap_lms.shared.auth.school.school import resolve_school, list_classes_for_school
-from tap_lms.shared.auth.school.roster import (
-    find_name_in_class as _find_name_in_class,
-    find_student_in_school as _find_student_in_school,
-    join_class,
-    create_and_join_class,
+from tap_lms.shared.auth.school.school import (
+    resolve_school,
+    list_classes_for_school,
+    find_class_by_code as _find_class_by_code,
 )
-from tap_lms.shared.profile.sync import get_profile_select_payload
+from tap_lms.shared.auth.school.roster import (
+    get_class_roster_denormalized,
+    join_class,
+)
+from tap_lms.shared.auth.school.confirm import build_school_login_payload
 
 
 @tap_app_method
 def resolve(school_id: str):
     """Entry point of the flow: resolves a typed school code and returns
-    every active Class at that school for the current academic year.
+    every active Class at that school for the current academic year,
+    now including teacher_name and course_name per class.
 
-    No token is minted or returned here any more -- the Worker mints the
-    school_token itself (schoolHandlers.ts::resolve), off this response's
-    own `school` field (the resolved doc name), never off the raw,
-    client-typed school_id.
+    No token is minted or returned here -- the Worker mints the
+    school_token itself (schoolHandlers.ts::resolve), off this
+    response's own `school` field (the resolved doc name), never off the
+    raw, client-typed school_id.
     """
     if not school_id or not str(school_id).strip():
         raise InvalidInput("school_id missing")
@@ -95,72 +137,59 @@ def resolve(school_id: str):
 
 
 @tap_app_method
-def find_name_in_class(school: str, class_id: str, name_query: str):
-    """Student has picked a Class -- search for their name on that
-    class's own roster. `school` here is whatever the Worker forwarded
-    after verifying the caller's school_token itself -- see
-    requireSchoolToken in auth/middleware.ts; Frappe trusts it as an
-    ordinary parameter the same way it already trusts student_id from
-    every requireStudentToken-gated route."""
-    _assert_class_belongs_to_school(class_id, school)
-    matches = _find_name_in_class(class_id, name_query)
-    return {"matches": matches}
+def find_class_by_code(school: str, class_id: str):
+    """New: resolves a class code typed directly by the student/device,
+    skipping the schoolwide class list in resolve() entirely. Scoped to
+    `school` -- the Worker-verified school this call's school_token was
+    issued for, forwarded as an ordinary parameter exactly like every
+    other `school` param in this module. No new token type is minted or
+    required.
+    """
+    return _find_class_by_code(school, class_id)
 
 
 @tap_app_method
-def find_name_in_school(school: str, class_id: str, name_query: str):
-    """Not found in the class -- fall back to a Student-table search by
-    (school, grade), with grade derived server-side from class_id."""
-    grade = _grade_for_class(class_id, school)
-    matches = _find_student_in_school(school, grade, name_query)
-    return {"matches": matches}
+def get_class_roster(school: str, class_id: str):
+    """Returns the denormalized roster for an already-resolved class:
+    every student currently on class_id's roster, as flat {student_id,
+    name1, phone_last2} rows. Replaces the old find_name_in_class /
+    find_name_in_school search round trip -- no fuzzy matching, no
+    normalization. The frontend matches a typed name + last-2-digits
+    against this list and picks a student_id from it, which it then
+    passes to confirm() unchanged.
+
+    class_id is checked against `school` first (same guard confirm()
+    already runs) so a roster from one school's class can't be pulled
+    using another school's school_token.
+    """
+    _assert_class_belongs_to_school(class_id, school)
+    return {"roster": get_class_roster_denormalized(class_id)}
 
 
 @tap_app_method
 def confirm(school: str, class_id: str, student_id: str, found_via: str):
-    """Confirms a found student (either search path): joins them to
-    class_id, then logs them straight in and returns the SAME payload
-    shape the phone/magic-link flow returns after login
-    (shared.profile.sync.get_profile_select_payload) -- not the old bare
-    confirm_student() fields. Raises ConflictError (409,
-    error_code='student_already_in_class') when found_via='school_search'
-    and the student is already on a different active class this academic
-    year -- blocks, does not auto-move.
+    """Confirms a found student (student_id resolved by the frontend
+    from get_class_roster's list): joins them to class_id, then logs
+    them straight in and returns build_school_login_payload's payload
+    (course_id/course_name now sourced from Class.course, not
+    ProgramEnrollment -- see module docstring).
+
+    Raises ConflictError (409, error_code='student_already_in_class')
+    when found_via='school_search' and the student is already on a
+    different active class this academic year -- blocks, does not
+    auto-move. found_via='class_roster' is the expected value for a
+    student_id obtained via get_class_roster (they're already confirmed
+    to be on THIS class's roster by construction); 'school_search'
+    remains valid for any other resolution path that still wants the
+    conflict check enforced.
 
     The Worker still mints the real student session token off this
-    response's own student_id field (mintStudentToken, the same function
-    authHandlers.ts::redeem/selectProfile already use) -- unchanged by
-    this revision."""
+    response's own student_id field (mintStudentToken) -- unchanged.
+    """
     _assert_class_belongs_to_school(class_id, school)
     _assert_student_belongs_to_school(student_id, school)
     join_class(class_id, student_id, found_via)
-    return get_profile_select_payload(student_id)
-
-
-@tap_app_method
-def register_new(school: str, class_id: str, name1: str, gender: str | None = None):
-    """No Student match anywhere -- creates a brand-new Student scoped to
-    this class's own school/grade, joins them directly, and logs them in
-    the same way confirm() now does: returns
-    shared.profile.sync.get_profile_select_payload's full payload, not
-    the old bare confirm_student() fields. The Worker mints the token off
-    this response's student_id field, same as confirm() above.
-
-    NOTE: get_profile_select_payload internally resolves the student's
-    active ProgramEnrollment. A brand-new student created here has no
-    enrollment yet -- this is UNTESTED against that case and may raise
-    rather than return a payload; see get_active_program_enrollment's own
-    behavior for a student with zero enrollments."""
-    _assert_class_belongs_to_school(class_id, school)
-    result = create_and_join_class(class_id, name1, gender)
-    return get_profile_select_payload(result["student_id"])
-
-
-def _grade_for_class(class_id: str, school: str) -> str:
-    row = frappe.db.get_value("Class", class_id, ["grade", "school"], as_dict=True)
-    if not row or row.school != school:
-        frappe.throw("class does not belong to this school")
-    return row.grade
+    return build_school_login_payload(student_id, class_id)
 
 
 def _assert_class_belongs_to_school(class_id: str, school: str) -> None:

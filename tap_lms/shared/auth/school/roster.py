@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import frappe
@@ -14,6 +13,12 @@ def find_name_in_class(class_id: str, name_query: str) -> list[dict]:
     """Fuzzy search over the STUDENT rows already on this Class's own
     roster (Class.students -> Class Student -> Student), not over the
     whole school.
+
+    UNUSED by api/school.py as of the course-on-class / denormalized-
+    roster revision -- kept here untouched, on purpose, as a rollback
+    safety net and for a possible future "search whole school" UI
+    option (see get_class_roster_denormalized below, which replaces
+    this for the current flow).
 
     Returns [{"student_id":..., "display_name":...}, ...].
 
@@ -50,6 +55,11 @@ def find_name_in_class(class_id: str, name_query: str) -> list[dict]:
 # ---------------------------------------------------------------------
 def find_student_in_school(school: str, grade: str, name_query: str) -> list[dict]:
     """Fuzzy search over Student rows scoped to (school_id, grade) only.
+
+    UNUSED by api/school.py as of the course-on-class / denormalized-
+    roster revision -- kept here untouched, same reasoning as
+    find_name_in_class above.
+
     Does NOT filter by division (deliberately) and does NOT filter out
     students already in some OTHER class -- that check happens
     separately, only once a specific student is CONFIRMED (see
@@ -75,6 +85,57 @@ def find_student_in_school(school: str, grade: str, name_query: str) -> list[dic
         as_dict=True,
     )
     return [{"student_id": r["name"], "display_name": r["name1"]} for r in rows]
+
+
+def _phone_last2(phone: str | None) -> str:
+    """Last 2 characters of the raw stored phone value. Student.phone is
+    always stored digits-only (10 or 12-digit, 91-prefixed), so no
+    stripping/normalization is done here. Returns "" for a missing/short
+    phone rather than raising, since a student with no phone on file
+    should still appear in the roster list (just with an empty
+    disambiguator)."""
+    phone = (phone or "").strip()
+    return phone[-2:] if len(phone) >= 2 else phone
+
+
+def get_class_roster_denormalized(class_id: str) -> list[dict]:
+    """Every student on this Class's own roster, flat and denormalized:
+    {student_id, name1, phone_last2}. No search, no similarity ranking,
+    no pg_trgm -- this is a plain join replacing find_name_in_class for
+    the current flow. Ordering is by name1 for a stable, human-scannable
+    list in the UI.
+
+    Class Student carries only `student` (a Link) -- no student_name
+    column any more -- so name1 always comes from this join, never from
+    a fetched/cached field on the child row.
+
+    Intentionally denormalized per product decision: trades a
+    normalized shape for a flat list the frontend can render directly
+    without another join on its own side. Fine at this roster size (a
+    single class, not the whole school).
+    """
+    if not class_id:
+        raise InvalidInput("class_id is required")
+
+    rows = frappe.db.sql(
+        """
+        SELECT s.name AS student_id, s.name1, s.phone
+          FROM "tabClass Student" cs
+          JOIN "tabStudent" s ON s.name = cs.student
+         WHERE cs.parent = %(class_id)s
+         ORDER BY s.name1 ASC
+        """,
+        {"class_id": class_id},
+        as_dict=True,
+    )
+    return [
+        {
+            "student_id": r["student_id"],
+            "name1": r["name1"],
+            "phone_last2": _phone_last2(r.get("phone")),
+        }
+        for r in rows
+    ]
 
 
 # ---------------------------------------------------------------------
@@ -123,12 +184,15 @@ def join_class(class_id: str, student_id: str, found_via: str) -> dict:
 
     found_via:
       - "class_roster": student was found directly on the chosen
-        class's own roster. Already there by construction, so this is
-        an idempotent no-op join -- still runs through the same code
-        path as "school_search" so callers have one shape to handle
-        either way. No conflict check needed/run.
-      - "school_search": student was found via the broader school+grade
-        search. Runs assert_student_not_in_another_class FIRST -- raises
+        class's own roster (via get_class_roster_denormalized). Already
+        there by construction, so this is an idempotent no-op join --
+        still runs through the same code path as "school_search" so
+        callers have one shape to handle either way. No conflict check
+        needed/run.
+      - "school_search": student was found via a broader school+grade
+        search (find_student_in_school -- currently unused by
+        api/school.py, kept for a future caller). Runs
+        assert_student_not_in_another_class FIRST -- raises
         ConflictError if they're already elsewhere this year. Only once
         that passes does this append a Class Student row.
 
@@ -156,6 +220,13 @@ def join_class(class_id: str, student_id: str, found_via: str) -> dict:
 # ---------------------------------------------------------------------
 # No Student match at all -> create a new Student AND join them to the
 # chosen Class in one step.
+#
+# UNUSED by api/school.py as of this revision -- the "create new
+# student" flow is dropped from the exposed endpoints for now (product
+# decision). Left completely untouched here, same rollback-safety-net
+# reasoning as find_name_in_class / find_student_in_school above: it's a
+# one-line re-wire (re-add a register_new endpoint in api/school.py) if
+# the flow comes back, not a rewrite.
 # ---------------------------------------------------------------------
 def create_and_join_class(class_id: str, name1: str, gender: str | None = None) -> dict:
     """Creates a brand-new Student row (consent_status: Not Requested,

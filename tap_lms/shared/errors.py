@@ -112,4 +112,8 @@ class SchoolNotFound(SharedError):
     code = "school_not_found"
 
     def __init__(self, message: str = "School not found"):
-        super().__init__(message)
+        super().__init__(message) 
+        
+class ClassNotFound(NotFound):
+    def __init__(self, message: str = "class not found"):
+        super().__init__(message, error_code="class_not_found")

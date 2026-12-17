@@ -12,6 +12,7 @@
   "school",
   "grade",
   "division",
+  "course_vertical",
   "academic_year",
   "column_break_1",
   "teacher",
@@ -44,6 +45,15 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Division",
+   "reqd": 1
+  },
+  {
+   "fieldname": "course_vertical",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Course Vertical",
+   "options": "Course Verticals",
    "reqd": 1
   },
   {
@@ -88,7 +98,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-15 00:00:00.000000",
+ "modified": "2026-12-17 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Tap Lms",
  "name": "Class",

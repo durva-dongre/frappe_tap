@@ -38,6 +38,7 @@ class Class(Document):
                 "school": self.school,
                 "grade": self.grade,
                 "division": self.division,
+                "course_vertical": self.course_vertical,
                 "academic_year": self.academic_year,
                 "active": 1,
                 "name": ["!=", self.name],
@@ -46,7 +47,7 @@ class Class(Document):
         if clash:
             frappe.throw(
                 f"An active class already exists for {self.school} / Grade {self.grade} / "
-                f"{self.division} / {self.academic_year}"
+                f"{self.division} / {self.course_vertical} / {self.academic_year}"
             )
 
     def validate_monitor_in_roster(self):
