@@ -27,7 +27,10 @@ def list_classes_for_school(school: str) -> list[dict]:
     Returns teacher_name and course_vertical_name per class (one query,
     two LEFT JOINs -- not a second round trip per class) since multiple
     same-grade/division classes can now differ only by course vertical,
-    and the picker needs to disambiguate them visually.
+    and the picker needs to disambiguate them visually. course_vertical_name
+    here is Course Verticals.name2 (the short label, e.g. "Coding"), same
+    field find_class_by_code uses below -- kept consistent across both
+    functions so the two never show a different name for the same vertical.
 
     Teacher has no single "name" field -- it's first_name + last_name
     (last_name is optional, not reqd) -- so teacher_name is built with
@@ -38,12 +41,6 @@ def list_classes_for_school(school: str) -> list[dict]:
     rows or dangle one between first and last name when last_name is
     unset.
 
-    course_vertical_name comes from Course Verticals.name1 (the
-    vertical's display name, e.g. "Visual Arts") -- Course Verticals
-    autonames on name2 (its short label), so name1 is the field to
-    join for a human-readable name here, same role Course.name1 played
-    before this doctype was swapped in.
-
     Deliberately excludes inactive Classes and Classes from a prior
     academic year -- a student resolving their school today should only
     ever see this year's live classes.
@@ -53,7 +50,7 @@ def list_classes_for_school(school: str) -> list[dict]:
         """
         SELECT c.name, c.grade, c.division,
                CONCAT_WS(' ', t.first_name, NULLIF(t.last_name, '')) AS teacher_name,
-               cv.name1 AS course_vertical_name
+               cv.name2 AS course_vertical_name
           FROM "tabClass" c
           LEFT JOIN "tabTeacher" t ON t.name = c.teacher
           LEFT JOIN "tabCourse Verticals" cv ON cv.name = c.course_vertical
@@ -89,16 +86,19 @@ def find_class_by_code(school: str, class_id: str) -> dict:
     grade/division, since this is the "is this your class?"
     confirmation screen and the UI needs to show more than just
     grade+division once a course vertical can differ between
-    same-grade classes. One query for the class row, two scalar lookups
-    for the names (teacher/course-vertical rows are tiny reference
-    tables, each hit by primary key -- cheap relative to the single
-    round trip this endpoint saves the caller by skipping the schoolwide
-    list).
+    same-grade classes. course_vertical_name is Course Verticals.name2
+    (the short label, e.g. "Coding") -- not name1 (the fuller display
+    name, e.g. "STEM - Coding") -- matching list_classes_for_school
+    above, so the label shown here is the same one shown there. One
+    query for the class row, two scalar lookups for the names
+    (teacher/course-vertical rows are tiny reference tables, each hit by
+    primary key -- cheap relative to the single round trip this endpoint
+    saves the caller by skipping the schoolwide list).
 
     Teacher has no single "name" field -- it's first_name + last_name
     (last_name is optional) -- so teacher_name is assembled here from
     both parts rather than read off a non-existent "name1"/"name" column
-    on Teacher (Course Verticals' name1 is a real field on that
+    on Teacher (Course Verticals' name2 is a real field on that
     doctype; Teacher's is not the same shape).
 
     Raises ClassNotFound (not a generic InvalidInput) if class_id exists
@@ -130,7 +130,7 @@ def find_class_by_code(school: str, class_id: str) -> dict:
             ) or None
 
     course_vertical_name = (
-        frappe.db.get_value("Course Verticals", row.course_vertical, "name1")
+        frappe.db.get_value("Course Verticals", row.course_vertical, "name2")
         if row.course_vertical
         else None
     )
