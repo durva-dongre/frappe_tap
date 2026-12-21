@@ -40,6 +40,29 @@ response -- never present with blank/empty-string values -- so a
 template that only ever gets used for the matching sibling_count branch
 never sees a half-filled slot.
 
+LATEST REVISION -- FLAT "magic_link" (BARE CODE) ADDED ALONGSIDE
+"magic_link_url"
+-----------------------------------------------------------------------
+_flat_link_fields previously promoted "magic_link_url" (the full,
+shareable URL -- base_url + token + ?st_id=...) to each sibling's flat
+top-level keys, but never "magic_link" (the bare V2 token/code itself,
+with no base_url or st_id baked in). Both fields have always existed on
+every entry inside `links` (see _mint_link's return shape below); this
+revision only changes which of those fields _flat_link_fields also
+copies up to the top level.
+
+Now BOTH are flattened per sibling:
+
+    link<n>_magic_link       <- the bare code/token (NEW)
+    link<n>_magic_link_url   <- the full URL (unchanged, still there)
+
+Nothing is removed. Any existing Glific template already pointed at
+"@results.feedback_check_api.message.link1_magic_link_url" (etc.) keeps
+working exactly as before. A template that instead wants just the bare
+code -- e.g. to build its own URL, or to pass as a short button payload
+-- can now point at "@results.feedback_check_api.message.link1_magic_link"
+(etc.) instead.
+
 STATUS DISPLAY LABELS (this revision -- see "STATUS DISPLAY TEXT" below)
 -----------------------------------------------------------------------
 Earlier revisions rendered "status" as the plain classification word
@@ -231,17 +254,31 @@ def _join_first_names(first_names: list[str]) -> str:
 _MAX_FLAT_LINKS = 3
 
 # Exactly the per-sibling fields a Glific template actually references.
-_FLAT_LINK_FIELDS = ("first_name", "status", "submission_name", "magic_link_url", "dest_id")
+#
+# "magic_link" (the bare code/token) sits alongside "magic_link_url"
+# (the full shareable URL) -- see module docstring, "LATEST REVISION --
+# FLAT 'magic_link' (BARE CODE) ADDED ALONGSIDE 'magic_link_url'". Both
+# are already present on every entry inside `links` via _mint_link;
+# this tuple just controls which of those fields also get promoted to
+# flat, top-level link<n>_* keys.
+_FLAT_LINK_FIELDS = (
+    "first_name",
+    "status",
+    "submission_name",
+    "magic_link",
+    "magic_link_url",
+    "dest_id",
+)
 
 
 def _flat_link_fields(links: list[dict]) -> dict:
     """Returns flat, hardcoded, 1-based top-level keys --
     link1_first_name, link1_status, link1_submission_name,
-    link1_magic_link_url, link1_dest_id, then link2_*, link3_* -- for the
-    first _MAX_FLAT_LINKS (3) entries of `links`. No nesting of any
-    kind: every key sits directly at the top level of the returned dict,
-    which this function's caller then merges straight into the overall
-    response alongside "ok"/"mode"/"sibling_count"/etc.
+    link1_magic_link, link1_magic_link_url, link1_dest_id, then link2_*,
+    link3_* -- for the first _MAX_FLAT_LINKS (3) entries of `links`. No
+    nesting of any kind: every key sits directly at the top level of the
+    returned dict, which this function's caller then merges straight
+    into the overall response alongside "ok"/"mode"/"sibling_count"/etc.
 
     This exists because neither a plain JSON array nor a JSON object
     keyed by stringified index resolves through Glific's own
@@ -249,6 +286,10 @@ def _flat_link_fields(links: list[dict]) -> dict:
     module's own top-of-file docstring, "FLAT, HARDCODED TOP-LEVEL FIELD
     NAMES, NO NESTING AT ALL", for the full history of what was tried
     and why only this flat shape is reliable.
+
+    "magic_link" (bare code) and "magic_link_url" (full URL) are both
+    flattened -- a template can reference whichever one it needs; see
+    module docstring, "LATEST REVISION".
 
     If `links` has fewer than 3 entries, the higher-numbered keys
     (link2_*/link3_*, or just link3_*) are entirely ABSENT from the
@@ -520,10 +561,11 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
     classification, no enrollment-state side effects, mode computation --
     is UNCHANGED from prior revisions; see those revisions' own
     docstrings for the full worked examples and reasoning. This revision
-    only ADDS flat, hardcoded top-level fields, and changes the
-    "status" display text -- see also this module's own top-of-file
-    docstring, both "FLAT, HARDCODED TOP-LEVEL FIELD NAMES, NO NESTING
-    AT ALL" and "STATUS DISPLAY LABELS (this revision)".)
+    only ADDS a flat "magic_link" (bare code) field per sibling, and
+    changes the "status" display text -- see also this module's own
+    top-of-file docstring, "FLAT, HARDCODED TOP-LEVEL FIELD NAMES, NO
+    NESTING AT ALL", "LATEST REVISION", and "STATUS DISPLAY LABELS (this
+    revision)".)
 
     FIELDS:
 
@@ -540,17 +582,23 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
         top-level, as before).
 
       - link1_first_name, link1_status, link1_submission_name,
-        link1_magic_link_url, link1_dest_id -- and link2_*, link3_* the
-        same way -- are flat, top-level, hardcoded-name fields, ONE PER
-        SIBLING, with NO array or nested object involved at all. Built
-        by _flat_link_fields. This is what the Glific flow's templates
-        should point at (e.g.
+        link1_magic_link, link1_magic_link_url, link1_dest_id -- and
+        link2_*, link3_* the same way -- are flat, top-level,
+        hardcoded-name fields, ONE PER SIBLING, with NO array or nested
+        object involved at all. Built by _flat_link_fields. This is what
+        the Glific flow's templates should point at (e.g.
         "@results.feedback_check_api.message.link1_status" instead of
         the old "@results.feedback_check_api.message.links.0.status"),
         since neither a JSON array nor a dict keyed by stringified index
         resolved reliably through Glific's templating engine -- see the
         module docstring for that history. Absent (not blank) for any
         sibling slot beyond sibling_count.
+
+        link<n>_magic_link is the bare code/token (no base_url, no
+        st_id query param); link<n>_magic_link_url is the full,
+        shareable URL built from it. Both are present side by side so a
+        template can use whichever it needs -- see module docstring,
+        "LATEST REVISION".
 
       - STATUS DISPLAY TEXT (this revision): both the per-sibling
         "status" field inside `links` and the corresponding flat
@@ -576,16 +624,19 @@ def mint_magic_link_for_last_submission(phone: str, dest_type: str = "feedback",
             "link1_first_name": "...",        # present iff sibling_count >= 1
             "link1_status": "Pass 🎉" | "Reshare work 💪" | "pending ⏳",
             "link1_submission_name": "...",
-            "link1_magic_link_url": "...",
+            "link1_magic_link": "...",        # bare code/token
+            "link1_magic_link_url": "...",    # full URL
             "link1_dest_id": "...",
             "link2_first_name": "...",        # present iff sibling_count >= 2
             "link2_status": "...",
             "link2_submission_name": "...",
+            "link2_magic_link": "...",
             "link2_magic_link_url": "...",
             "link2_dest_id": "...",
             "link3_first_name": "...",        # present iff sibling_count >= 3
             "link3_status": "...",
             "link3_submission_name": "...",
+            "link3_magic_link": "...",
             "link3_magic_link_url": "...",
             "link3_dest_id": "...",
         }
