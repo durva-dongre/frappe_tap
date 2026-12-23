@@ -22,6 +22,7 @@ def get_profile(student_id: str):
         "state_name": fields["state_name"],
         "district_name": fields["district_name"],
         "school_name": fields["school_name"],
+        "phone": fields["phone"],
     }
 
 
@@ -64,4 +65,5 @@ def update_profile(student_id: str, name1: str | None = None, language: str | No
         "state_name": fields["state_name"],
         "district_name": fields["district_name"],
         "school_name": fields["school_name"],
+        "phone": fields["phone"],
     }

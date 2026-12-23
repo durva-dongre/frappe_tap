@@ -30,6 +30,20 @@ Link, still holding the TAP Language document's own name (e.g.
 "Marathi"), never the code itself. Nothing about get_profile_fields'
 own read-side code resolution (student.language -> language_code) needed
 to change for this.
+
+MASKED PHONE (this revision): get_profile_fields now also returns a
+"phone" field -- the student's own Student.phone, masked for display
+via mask_phone_for_display (defined in this module). Masking shows only
+the first 2 and last 2 digits of the student's actual 10-digit number
+(with the stored '91' country-code prefix stripped first, for a
+12-digit phone) and replaces everything in between with asterisks. The
+raw Student.phone value itself is never changed by this -- masking is
+applied only at the point this dict is built, the same "compute on
+read" convention shared/profile/sync.py already uses elsewhere in this
+codebase (e.g. _grading_award_for_submission, _completion_fields_for_
+submission). No endpoint lives in this module -- tap_app/api/profile.py
+is still the only place a Worker-facing route is defined; it simply
+forwards this dict's own "phone" key through unchanged.
 """
 
 from __future__ import annotations
@@ -67,11 +81,45 @@ def _resolve_language_doc_by_code(language_code: str) -> str:
     return doc_name
 
 
+def mask_phone_for_display(phone: str | None) -> str | None:
+    """Masks a student's phone number for display: shows only the first 2
+    and last 2 digits, with every digit in between replaced by an
+    asterisk.
+
+    For a 12-digit phone stored with the '91' country-code prefix, the
+    prefix is stripped first, and the mask is computed on the remaining
+    10 digits -- so a 10-digit phone and its 12-digit ('91'-prefixed)
+    equivalent produce the identical masked output (e.g. both
+    "9876543210" and "919876543210" mask to "98******10").
+
+    Returns None if phone is falsy (so a student with no phone on file
+    still reports "phone": None, not a masked empty string). Any value
+    that isn't a plain 10-digit number, or a 12-digit number starting
+    with '91' followed by 10 digits, is returned completely unchanged --
+    this function only knows how to mask those two known stored phone
+    shapes (see Student._get_phone_lookup_variants, which recognizes the
+    same two shapes on the write/lookup side) and never partially masks
+    or guesses at any other format.
+    """
+    if not phone:
+        return phone
+
+    digits = str(phone).strip()
+
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+
+    if len(digits) == 10 and digits.isdigit():
+        return f"{digits[:2]}{'*' * 6}{digits[-2:]}"
+
+    return phone
+
+
 def get_profile_fields(student_id: str) -> dict:
     student = frappe.db.get_value(
         "Student",
         student_id,
-        ["name1", "gender", "grade", "language", "state_id", "district_id", "school_id"],
+        ["name1", "gender", "grade", "language", "state_id", "district_id", "school_id", "phone"],
         as_dict=True,
     )
     if not student:
@@ -102,6 +150,7 @@ def get_profile_fields(student_id: str) -> dict:
         "state_name": state_name,
         "district_name": district_name,
         "school_name": school_name,
+        "phone": mask_phone_for_display(student.phone),
     }
 
 
@@ -139,12 +188,12 @@ def update_profile_fields(student_id: str, name1: str | None = None, language: s
     for the same field.
 
     Returns the same shape get_profile_fields already returns (full,
-    freshly-read profile fields, including the resolved language_code and
-    the state/district/school display names) so a caller gets back
-    exactly what it would see on its next /app/profile read, with no
-    separate re-fetch needed. This also means a response here is
-    byte-for-byte comparable with get_profile's own wire response (see
-    tap_app/api/profile.py). In particular, a successful
+    freshly-read profile fields, including the resolved language_code,
+    the masked phone, and the state/district/school display names) so a
+    caller gets back exactly what it would see on its next /app/profile
+    read, with no separate re-fetch needed. This also means a response
+    here is byte-for-byte comparable with get_profile's own wire response
+    (see tap_app/api/profile.py). In particular, a successful
     update_profile_fields(..., language="mr") call returns
     "language_code": "mr" in its response, the same code the caller just
     sent -- get_profile_fields' own doc-name -> code resolution round-
