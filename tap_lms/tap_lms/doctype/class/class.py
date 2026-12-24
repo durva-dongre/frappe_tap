@@ -7,10 +7,12 @@ from frappe.model.document import Document
 from tap_lms.shared.config.secrets_cache import get_current_academic_year
 
 # Random, non-sequential, collision-checked class id.
-# (Consider excluding visually ambiguous characters like 0/O, 1/I later,
-# if this code is ever shown directly to humans to type.)
-ALPHABET = string.ascii_uppercase + string.digits
-CLASS_ID_LENGTH = 6
+# Excludes visually ambiguous characters (0/O, 1/I) since this code is
+# shown directly to humans to type.
+ALPHABET = "".join(
+    c for c in (string.ascii_uppercase + string.digits) if c not in "0O1I"
+)
+CLASS_ID_LENGTH = 5
 MAX_AUTONAME_ATTEMPTS = 20
 
 
